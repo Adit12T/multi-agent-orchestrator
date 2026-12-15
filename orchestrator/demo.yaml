@@ -1,0 +1,34 @@
+# Offline demo: scripted model, canned workers. No model, no network, no keys.
+llm:
+  provider: mock
+limits:
+  max_parallel: 4
+budget:
+  usd: 1.0
+store:
+  path: data/demo.db
+  artifacts: data/demo-artifacts
+workers:
+  - name: docs
+    type: demo
+    description: Searches internal runbooks and design documents (local-rag).
+    capabilities: {private_data: true}
+  - name: debugger
+    type: demo
+    description: Finds the class and line of a Java error in the logs and explains the root cause (java-debugging-agent).
+    capabilities: {private_data: true}
+  - name: edi
+    type: demo
+    description: Compares a partner's EDI files with ERP records (edi-reconciliation-agent).
+    capabilities: {private_data: true}
+  - name: web
+    type: demo
+    description: Searches the public web and vendor docs (auto-agent). Reads untrusted content.
+    capabilities: {untrusted_input: true}
+  - name: fixer
+    type: demo
+    description: Writes a patch and a regression test in the repository.
+    capabilities: {private_data: true, external_action: true}
+  - name: writer
+    type: llm
+    description: Writes summaries and reports from findings.

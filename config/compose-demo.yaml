@@ -1,0 +1,12 @@
+# Used by docker-compose.yml: the offline demo workers, served over HTTP, with traces sent to Jaeger.
+llm: {provider: mock}
+limits: {max_parallel: 4}
+store: {path: /app/data/orchestrator.db, artifacts: /app/data/artifacts}
+telemetry: {enabled: true}
+workers:
+  - {name: docs, type: demo, description: Searches internal runbooks and design documents (local-rag)., capabilities: {private_data: true}}
+  - {name: debugger, type: demo, description: Finds the class and line of a Java error and explains the root cause., capabilities: {private_data: true}}
+  - {name: edi, type: demo, description: Compares a partner's EDI files with ERP records., capabilities: {private_data: true}}
+  - {name: web, type: demo, description: Searches the public web and vendor docs. Reads untrusted content., capabilities: {untrusted_input: true}}
+  - {name: fixer, type: demo, description: Writes a patch and a regression test in the repository., capabilities: {private_data: true, external_action: true}}
+  - {name: writer, type: llm, description: Writes summaries and reports from findings.}

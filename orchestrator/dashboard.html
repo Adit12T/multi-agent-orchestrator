@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>multi-agent-orchestrator</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --mute:#667085; --line:#e4e7ec; --ok:#12805c; --bad:#c4320a;
+          --wait:#b54708; --run:#175cd3; --skip:#98a2b3; }
+  [hidden] { display:none !important }
+  * { box-sizing:border-box } body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif; color:var(--ink); background:var(--bg) }
+  header { display:flex; gap:12px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line) }
+  header h1 { font-size:16px; margin:0; flex:1 } header input { width:220px }
+  main { display:grid; grid-template-columns:320px minmax(0,1fr); gap:16px; padding:16px 20px; align-items:start }
+  main > section { min-width:0 } .card { min-width:0; overflow:hidden }
+  @media (max-width:900px) { main { grid-template-columns:1fr } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--mute); margin:0 0 10px }
+  input, textarea, button { font:inherit } textarea, input { border:1px solid var(--line); border-radius:8px; padding:8px; width:100% }
+  button { border:1px solid var(--line); background:#fff; border-radius:8px; padding:6px 12px; cursor:pointer }
+  button.primary { background:var(--ink); color:#fff; border-color:var(--ink) } button.ok { color:var(--ok) } button.bad { color:var(--bad) }
+  .runs div { padding:8px; border-radius:8px; cursor:pointer; border:1px solid transparent }
+  .runs div:hover, .runs div.sel { background:var(--bg); border-color:var(--line) }
+  .goal { white-space:nowrap; overflow:hidden; text-overflow:ellipsis } .mute { color:var(--mute); font-size:12px }
+  .badge { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; background:var(--bg) }
+  .succeeded,.done { color:var(--ok) } .failed,.denied,.budget_exceeded { color:var(--bad) } .awaiting_approval,.waiting_approval,.partial { color:var(--wait) }
+  .running,.pending { color:var(--run) } .skipped { color:var(--skip) }
+  table { width:100%; border-collapse:collapse } td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top }
+  pre { white-space:pre-wrap; word-break:break-word; background:var(--bg); padding:10px; border-radius:8px; margin:0 }
+  #events { max-height:320px; overflow:auto; font:12px ui-monospace,Menlo,monospace }
+  .row { display:flex; gap:8px; align-items:center } .grid { display:grid; gap:16px }
+  .stats { display:flex; gap:20px; flex-wrap:wrap } .stats b { display:block; font-size:18px }
+</style>
+</head>
+<body>
+<header>
+  <h1>multi-agent-orchestrator</h1>
+  <input id="key" type="password" placeholder="API key (if set)" autocomplete="off">
+</header>
+<main>
+  <section class="grid">
+    <div class="card">
+      <h2>New goal</h2>
+      <textarea id="goal" rows="4" placeholder="Describe the goal"></textarea>
+      <div class="row" style="margin-top:8px"><button class="primary" id="go">Run</button><span id="msg" class="mute"></span></div>
+    </div>
+    <div class="card"><h2>Runs</h2><div class="runs" id="runs"></div></div>
+  </section>
+  <section class="grid" id="detail" hidden>
+    <div class="card">
+      <div class="row"><h2 style="flex:1;margin:0">Run <span id="rid"></span></h2>
+        <button id="resume">Resume</button><button id="fork">Fork</button></div>
+      <p id="rgoal"></p>
+      <div class="stats">
+        <div><span class="mute">Status</span><b id="rstatus"></b></div>
+        <div><span class="mute">Mode</span><b id="rmode">-</b></div>
+        <div><span class="mute">Cost (USD)</span><b id="rusd"></b></div>
+        <div><span class="mute">Tokens</span><b id="rtok"></b></div>
+        <div><span class="mute">Audit chain</span><b id="rchain"></b></div>
+      </div>
+    </div>
+    <div class="card"><h2>Plan</h2><table><thead><tr><th>Step</th><th>Worker</th><th>Deps</th><th>Status</th><th></th></tr></thead><tbody id="steps"></tbody></table></div>
+    <div class="card"><h2>Answer</h2><pre id="final">-</pre></div>
+    <div class="card"><h2>Events</h2><div id="events"></div></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let current = null, lastSeq = 0, timer = null;
+$("key").value = sessionStorage.getItem("mao-key") || "";
+$("key").onchange = () => sessionStorage.setItem("mao-key", $("key").value);
+
+async function api(path, opts = {}) {
+  const headers = {"content-type": "application/json"};
+  if ($("key").value) headers.authorization = "Bearer " + $("key").value;
+  const r = await fetch(path, {...opts, headers});
+  if (!r.ok) throw new Error((await r.text()) || r.status);
+  return r.json();
+}
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+
+async function loadRuns() {
+  try {
+    const runs = await api("/runs");
+    const box = $("runs"); box.replaceChildren();
+    for (const r of runs) {
+      const d = el("div"); if (r.id === current) d.className = "sel";
+      d.append(el("div", r.goal, "goal"));
+      const m = el("div", "", "mute"); m.append(el("span", r.status, r.status), document.createTextNode("  ·  " + r.id));
+      d.append(m); d.onclick = () => openRun(r.id); box.append(d);
+    }
+  } catch (e) { $("msg").textContent = e.message; }
+}
+
+async function openRun(id) {
+  current = id; lastSeq = 0; $("events").replaceChildren(); $("detail").hidden = false;
+  await refresh(); loadRuns();
+}
+
+async function decide(step, approve) {
+  const reason = approve ? "" : (prompt("Reason for denying?") || "");
+  await api(`/runs/${current}/steps/${step}/decision`, {method: "POST", body: JSON.stringify({approve, reason, by: "dashboard"})});
+  refresh();
+}
+
+async function refresh() {
+  if (!current) return;
+  const run = await api(`/runs/${current}`);
+  $("rid").textContent = run.id; $("rgoal").textContent = run.goal;
+  $("rstatus").textContent = run.status; $("rstatus").className = run.status;
+  $("rmode").textContent = run.route ? `${run.route.mode} / ${run.route.difficulty}` : "-";
+  $("rusd").textContent = (run.usd || 0).toFixed(4); $("rtok").textContent = run.tokens || 0;
+  $("rchain").textContent = run.chain_ok ? "intact" : "BROKEN"; $("rchain").className = run.chain_ok ? "succeeded" : "failed";
+  const status = Object.fromEntries(run.steps.map(s => [s.step_id, s]));
+  const body = $("steps"); body.replaceChildren();
+  for (const t of (run.plan ? run.plan.tasks : [])) {
+    const s = status[t.id] || {status: "pending"}; const tr = el("tr");
+    const c1 = el("td"); c1.append(el("b", t.id), el("div", t.objective, "mute")); tr.append(c1);
+    tr.append(el("td", t.worker), el("td", t.deps.join(", ") || "-"));
+    const c4 = el("td"); c4.append(el("span", s.status, "badge " + s.status)); if (s.error) c4.append(el("div", s.error, "mute")); tr.append(c4);
+    const c5 = el("td");
+    if (s.status === "awaiting_approval") {
+      const a = el("button", "Approve", "ok"); a.onclick = () => decide(t.id, true);
+      const d = el("button", "Deny", "bad"); d.onclick = () => decide(t.id, false); c5.append(a, d);
+    }
+    tr.append(c5); body.append(tr);
+  }
+  $("final").textContent = run.final || "-";
+  const evs = await api(`/runs/${current}/events?after=${lastSeq}`);
+  for (const ev of evs) {
+    lastSeq = ev.seq;
+    const line = el("div"); const t = new Date(ev.ts * 1000).toLocaleTimeString();
+    line.append(el("span", t + "  ", "mute"), el("b", ev.type), document.createTextNode(" " + (ev.step_id ? "[" + ev.step_id + "] " : "") + JSON.stringify(ev.data).slice(0, 220)));
+    if (ev.type === "approval_required") line.className = "awaiting_approval";
+    $("events").append(line); $("events").scrollTop = 1e9;
+  }
+}
+
+$("go").onclick = async () => {
+  const goal = $("goal").value.trim(); if (goal.length < 3) return;
+  try { const r = await api("/runs", {method: "POST", body: JSON.stringify({goal})}); $("goal").value = ""; openRun(r.run_id); }
+  catch (e) { $("msg").textContent = e.message; }
+};
+$("resume").onclick = async () => { await api(`/runs/${current}/resume`, {method: "POST"}); refresh(); };
+$("fork").onclick = async () => {
+  const step = prompt("Re-run from which step? (empty = whole plan)") || null;
+  const r = await api(`/runs/${current}/fork`, {method: "POST", body: JSON.stringify({from_step: step})}); openRun(r.run_id);
+};
+loadRuns();
+timer = setInterval(() => { refresh().catch(() => {}); loadRuns(); }, 1500);
+</script>
+</body>
+</html>

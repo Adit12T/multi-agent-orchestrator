@@ -1,0 +1,23 @@
+# Offline demo stack: orchestrator (dashboard + API + A2A) and Jaeger for traces. No model or key needed.
+#   docker compose up -d --build --wait
+#   dashboard http://127.0.0.1:8200   traces http://127.0.0.1:16686 (service multi-agent-orchestrator)
+services:
+  orchestrator:
+    build: .
+    ports: ["127.0.0.1:8200:8200"]
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      ORCHESTRATOR_API_KEY: ${ORCHESTRATOR_API_KEY:-}
+    volumes:
+      - ./config/compose-demo.yaml:/app/config/config.yaml:ro
+      - orchestrator-data:/app/data
+    depends_on: [jaeger]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["127.0.0.1:16686:16686"]
+
+volumes:
+  orchestrator-data:

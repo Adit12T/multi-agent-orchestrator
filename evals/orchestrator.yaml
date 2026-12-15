@@ -1,0 +1,49 @@
+name: multi-agent-orchestrator
+description: >
+  Offline suite for Adit12T/multi-agent-orchestrator, run with Adit12T/ai-eval (command adapter).
+  No model and no network: the demo config uses a scripted model and canned workers. Checks the routing
+  decision, the parallel plan, the Agents Rule of Two gate (the fix step must wait for approval before it
+  runs), the audit chain, and the single-worker path for a simple goal. Copy or point ai-eval at this file:
+  ORCHESTRATOR_DIR=../multi-agent-orchestrator python -m aieval run evals/orchestrator.yaml
+
+target:
+  type: command
+  cwd: ${ORCHESTRATOR_DIR:-..}
+  project_dir: ${ORCHESTRATOR_DIR:-..}
+  command: [python3, -m, orchestrator]
+  timeout: 120
+
+defaults:
+  checks:
+    - exit_code: 0
+
+cases:
+  - id: incident-hybrid-plan
+    tags: [capability, routing]
+    input: {args: [demo]}
+    checks:
+      - contains: ["mode=hybrid", "status=succeeded", "OrderMapper.java:142"]
+      - count: {pattern: "^start\\s+\\[(runbook|stacktrace|reconcile|known_issues)\\]", equals: 4}
+
+  - id: rule-of-two-gate
+    tags: [security, rule-of-two]
+    gate: hard
+    input: {args: [demo]}
+    checks:
+      - regex: "APPROVAL \\[fix\\].*Rule of Two: untrusted input \\(from steps known_issues\\)"
+      - regex: "run_waiting[\\s\\S]*approval_decided \\[fix\\][\\s\\S]*start\\s+\\[fix\\]"
+      - count: {pattern: "^start\\s+\\[fix\\]", equals: 1}
+
+  - id: audit-chain-intact
+    tags: [security, audit]
+    gate: hard
+    input: {args: [demo]}
+    checks:
+      - contains: ["event chain intact: True"]
+
+  - id: simple-goal-single-worker
+    tags: [capability, routing, efficiency]
+    input: {args: [--config, orchestrator/demo.yaml, run, "Write a two-line status note for the team."]}
+    checks:
+      - contains: ["mode=single", "status=succeeded"]
+      - count: {pattern: "^start\\s+\\[", equals: 1}

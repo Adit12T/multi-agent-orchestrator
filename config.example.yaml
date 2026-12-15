@@ -1,0 +1,64 @@
+# Copy to config.yaml. ${VAR:-default} values come from the environment. Never put keys in this file.
+
+llm:
+  provider: openai                                   # any OpenAI-compatible API
+  base_url: ${GATEWAY_URL:-http://127.0.0.1:8100/v1} # llm-gateway-otel (or Ollama: http://127.0.0.1:11434/v1)
+  api_key_env: GATEWAY_API_KEY                       # name of the env var that holds the key
+  structured_output: true
+  aliases:                                           # gateway aliases; each can fall back across providers
+    router: fast-local
+    planner: strong-local
+    worker: fast-local
+    verifier: strong-local
+    synthesizer: strong-local
+    escalate: frontier                               # used after a verifier rejection and for hard goals
+
+limits:
+  max_parallel: 2          # keep at or below OLLAMA_NUM_PARALLEL when workers share one local Ollama
+  step_timeout_s: 900
+  retries: 2
+  verifier_retries: 1
+  max_steps: 40
+
+budget:
+  usd: 0.50
+  tokens: 300000
+  wall_s: 1800
+
+policy:
+  rule_of_two: true
+  approve_external_actions: true
+  verify_with_llm: true
+
+store:
+  path: data/orchestrator.db
+  artifacts: data/artifacts
+
+telemetry:
+  enabled: false           # true + pip install .[otel] + OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+
+workers:
+  - name: docs
+    type: local_rag
+    url: ${RAG_URL:-http://127.0.0.1:8000}
+    description: Answers from your own documents with citations (Adit12T/local-rag).
+    capabilities: {private_data: true}
+    cache_ttl_s: 600
+
+  - name: researcher
+    type: command
+    command: [python, "${AUTO_AGENT_DIR:-../auto-agent}/agent.py", "{brief}", --quiet, --max-steps, "20"]
+    output_marker: FINAL ANSWER         # auto-agent prints its answer after this banner
+    description: Autonomous agent that searches the web and reads pages (Adit12T/auto-agent).
+    capabilities: {untrusted_input: true}
+    timeout_s: 900
+
+  - name: debugger
+    type: a2a
+    url: ${DEBUG_AGENT_URL:-http://127.0.0.1:8301/a2a}
+    description: Finds the class and line of a Java error and explains the root cause.
+    capabilities: {private_data: true}
+
+  - name: writer
+    type: llm
+    description: Writes summaries, reports and drafts from findings.
