@@ -308,13 +308,13 @@ class Orchestrator:
                 self.emit(run_id, "cache_hit", step_id, worker=name)
                 return cached.model_copy(update={"usd": 0.0, "tokens": 0})
         breaker = self.breakers[name]
-        breaker.before()
         remote = cfg.type in ("a2a", "local_rag")
 
         def on_retry(n: int, exc: BaseException) -> None:
             self.emit(run_id, "step_retry", step_id, attempt=n, error=str(exc)[:300])
 
         async with self._global, self._per_worker[name]:
+            breaker.before()      # checked after the wait for a slot: the breaker may have opened meanwhile
             with telemetry.span(f"invoke_agent {name}", kind="client" if remote else "internal", attributes={
                     "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": name,
                     "orchestrator.step_id": step_id}):
