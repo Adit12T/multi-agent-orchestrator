@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Durable state in SQLite (default, one host) or PostgreSQL (``store.path: postgresql://...``, several hosts).
 
 * ``runs``      one row per goal
@@ -12,7 +14,9 @@ A crash loses only steps that were running. ``resume`` re-runs those and skips e
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -43,6 +47,7 @@ CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts 
 CREATE TABLE IF NOT EXISTS inputs (
   run_id TEXT NOT NULL, step_id TEXT NOT NULL, question TEXT, answer TEXT, by TEXT, ts REAL,
   PRIMARY KEY (run_id, step_id));
+CREATE TABLE IF NOT EXISTS leases (run_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL);
 """
 
 # The same tables for PostgreSQL. Times are DOUBLE PRECISION: the event hash covers ts to the microsecond.
@@ -61,6 +66,8 @@ PG_SCHEMA = [
     "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL)",
     "CREATE TABLE IF NOT EXISTS inputs (run_id TEXT NOT NULL, step_id TEXT NOT NULL, question TEXT, answer TEXT, "
     "by TEXT, ts DOUBLE PRECISION, PRIMARY KEY (run_id, step_id))",
+    "CREATE TABLE IF NOT EXISTS leases (run_id TEXT PRIMARY KEY, owner TEXT NOT NULL, "
+    "expires DOUBLE PRECISION NOT NULL)",
 ]
 
 
@@ -72,11 +79,15 @@ def _dump(model) -> str | None:
 
 
 class Store:
-    def __init__(self, path: str | Path, artifacts: str | Path):
+    def __init__(self, path: str | Path, artifacts: str | Path, audit_key: str | bytes | None = None):
+        """``audit_key`` (default: env ORCHESTRATOR_AUDIT_KEY) turns the event chain into an HMAC chain, so a
+        person with write access to the database but not the key cannot rewrite history and re-chain it."""
         self.path = str(path)
+        key = audit_key if audit_key is not None else os.environ.get("ORCHESTRATOR_AUDIT_KEY", "")
+        self._audit_key = key.encode() if isinstance(key, str) else key
         self.pg = self.path.startswith(("postgresql://", "postgres://"))
         self.artifacts = Path(artifacts)
-        self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.artifacts.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = threading.Lock()
         if self.pg:
             try:
@@ -89,7 +100,8 @@ class Store:
                 self._db.execute(stmt)
         else:
             if self.path != ":memory:":
-                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                Path(self.path).touch(mode=0o600, exist_ok=True)      # results and prompts are private data
             self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA journal_mode=WAL")
@@ -202,9 +214,11 @@ class Store:
                 seq = cur.lastrowid
         return {"seq": seq, "run_id": run_id, "ts": ts, "type": type_, "step_id": step_id, "data": json.loads(body)}
 
-    @staticmethod
-    def _digest(prev_hash: str, run_id: str, ts: float, type_: str, step_id: str | None, body: str) -> str:
-        return hashlib.sha256(f"{prev_hash}|{run_id}|{ts:.6f}|{type_}|{step_id}|{body}".encode()).hexdigest()
+    def _digest(self, prev_hash: str, run_id: str, ts: float, type_: str, step_id: str | None, body: str) -> str:
+        msg = f"{prev_hash}|{run_id}|{ts:.6f}|{type_}|{step_id}|{body}".encode()
+        if self._audit_key:
+            return hmac.new(self._audit_key, msg, hashlib.sha256).hexdigest()
+        return hashlib.sha256(msg).hexdigest()
 
     def events(self, run_id: str, after: int = 0) -> list[dict[str, Any]]:
         rows = self._x("SELECT seq, ts, type, step_id, data FROM events WHERE run_id=? AND seq>? ORDER BY seq",
@@ -232,6 +246,27 @@ class Store:
     def decision(self, run_id: str, step_id: str) -> str | None:
         rows = self._x("SELECT decision FROM approvals WHERE run_id=? AND step_id=?", (run_id, step_id))
         return rows[0]["decision"] if rows else None
+
+    # leases: one process at a time executes a run, also across hosts ---------------------------------
+    def acquire_lease(self, run_id: str, owner: str, ttl_s: float) -> bool:
+        now = time.time()
+        self._x("INSERT INTO leases (run_id, owner, expires) VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
+                "owner=excluded.owner, expires=excluded.expires WHERE leases.expires < ? OR leases.owner = ?",
+                (run_id, owner, now + ttl_s, now, owner))
+        rows = self._x("SELECT owner FROM leases WHERE run_id=?", (run_id,))
+        return bool(rows) and rows[0]["owner"] == owner
+
+    def renew_lease(self, run_id: str, owner: str, ttl_s: float) -> bool:
+        self._x("UPDATE leases SET expires=? WHERE run_id=? AND owner=?", (time.time() + ttl_s, run_id, owner))
+        rows = self._x("SELECT owner FROM leases WHERE run_id=?", (run_id,))
+        return bool(rows) and rows[0]["owner"] == owner
+
+    def release_lease(self, run_id: str, owner: str) -> None:
+        self._x("DELETE FROM leases WHERE run_id=? AND owner=?", (run_id, owner))
+
+    def lease_owner(self, run_id: str) -> str | None:
+        rows = self._x("SELECT owner, expires FROM leases WHERE run_id=?", (run_id,))
+        return rows[0]["owner"] if rows and rows[0]["expires"] >= time.time() else None
 
     # inputs (a worker asked a question) -------------------------------------------------------------
     def ask(self, run_id: str, step_id: str, question: str) -> None:

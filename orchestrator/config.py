@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Configuration: one YAML file, with ${VAR} and ${VAR:-default} taken from the environment.
 
 Secrets (API keys) are never in the file. The file names the environment variable that holds them.
@@ -43,6 +45,7 @@ class WorkerConfig(BaseModel):
     command: list[str] | None = None
     workdir: str | None = None
     output_marker: str | None = None   # command workers: keep only stdout after the last line with this text
+    env_passthrough: list[str] = Field(default_factory=list)   # command workers: extra env vars they may see
     skill: str | None = None
     capabilities: Capabilities = Field(default_factory=Capabilities)
     timeout_s: float = 300
@@ -53,11 +56,14 @@ class WorkerConfig(BaseModel):
     # a2a workers
     stream: bool = False                      # use SendStreamingMessage (SSE) and report progress live
     card_public_key_file: str | None = None   # pin a key: the worker's Agent Card must carry a valid signature
+    card_jwks_url: str | None = None          # or pin a key-set URL (supports key rotation by kid)
     # sandbox workers: a model writes a script; Docker runs it with no network, read-only root, limits
     image: str = "python:3.12-slim"
     network: bool = False
     memory: str = "512m"
     cpus: str = "1"
+    runtime: str = Field("docker", pattern="^(docker|podman)$")
+    runtime_args: list[str] = Field(default_factory=list)   # for example ["--runtime=runsc"] for gVisor
     # mcp workers: one tool on an MCP server (for example behind mcp-guard)
     tool: str | None = None
     argument: str | None = None          # put the brief in this argument; empty = a model fills all arguments
@@ -100,6 +106,8 @@ class Limits(BaseModel):
     summary_chars: int = Field(6000, ge=500)  # what a worker may pass on; the rest goes to the artifact
     breaker_failures: int = Field(3, ge=1)
     breaker_reset_s: float = 60
+    lease_ttl_s: float = Field(60, ge=1)    # a crashed host's runs can be resumed elsewhere after this
+    max_active_runs: int = Field(8, ge=1)   # the API answers 429 above this
 
 
 class BudgetConfig(BaseModel):

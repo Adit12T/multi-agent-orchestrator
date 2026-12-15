@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """MCP (Model Context Protocol), both directions. Needs the official SDK: ``pip install .[mcp]`` (mcp 2.x).
 
 1. ``MCPToolWorker``: a worker that is one tool on an MCP server. Point ``url`` at mcp-guard, and the

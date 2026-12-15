@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Security policy enforced in code, not in prompts.
 
 Agents Rule of Two (Meta, Oct 2025): in one session, hold at most two of

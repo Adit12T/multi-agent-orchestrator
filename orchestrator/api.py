@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """HTTP API, A2A endpoint and dashboard.
 
 REST    POST /runs, GET /runs/{id}, GET /runs/{id}/events, GET /runs/{id}/stream (SSE), approvals, resume,
@@ -25,6 +27,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__, telemetry
 from .config import Settings
@@ -38,6 +41,8 @@ A2A_STATE = {"running": "TASK_STATE_WORKING", "waiting_approval": "TASK_STATE_IN
              "succeeded": "TASK_STATE_COMPLETED", "partial": "TASK_STATE_COMPLETED",
              "failed": "TASK_STATE_FAILED", "budget_exceeded": "TASK_STATE_FAILED"}
 
+
+MAX_BODY = 1_000_000      # bytes; goals are short, artifacts are never uploaded
 
 STREAMED = {"routed", "plan_created", "step_started", "step_succeeded", "step_failed", "step_rejected",
             "approval_required", "input_required", "run_finished"}
@@ -55,6 +60,11 @@ class DecisionIn(BaseModel):
 
 class AnswerIn(BaseModel):
     answer: str = Field(min_length=1, max_length=8000)
+    by: str = Field("api", max_length=100)
+
+
+class SteerIn(BaseModel):
+    note: str = Field(min_length=1, max_length=2000)
     by: str = Field("api", max_length=100)
 
 
@@ -88,7 +98,34 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         if orch is None:
             await holder["o"].aclose()
 
-    app = FastAPI(title="multi-agent-orchestrator", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="multi-agent-orchestrator", version=__version__, lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+
+    # Host allowlist: stops DNS-rebinding pages from talking to a local orchestrator.
+    hosts = ["127.0.0.1", "localhost", "[::1]", "testserver"] + [
+        h.strip() for h in os.environ.get("ORCHESTRATOR_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    @app.middleware("http")
+    async def limits_and_headers(request: Request, call_next):
+        size = request.headers.get("content-length")
+        if size and size.isdigit() and int(size) > MAX_BODY:
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
+        if request.method == "POST" and request.url.path.startswith(("/runs", "/a2a")):
+            ctype = request.headers.get("content-type", "")
+            if request.headers.get("content-length", "0") != "0" and not ctype.startswith("application/json"):
+                # a cross-site form can send text/plain without a CORS preflight; JSON cannot
+                return JSONResponse({"detail": "content-type must be application/json"}, status_code=415)
+        response = await call_next(request)
+        response.headers.setdefault("x-content-type-options", "nosniff")
+        response.headers.setdefault("x-frame-options", "DENY")
+        response.headers.setdefault("referrer-policy", "no-referrer")
+        if request.url.path == "/":
+            response.headers.setdefault("content-security-policy",
+                                        "default-src 'self'; script-src 'unsafe-inline' 'self'; "
+                                        "style-src 'unsafe-inline' 'self'; img-src 'self' data:; "
+                                        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        return response
 
     def o() -> Orchestrator:
         return holder["o"]
@@ -105,6 +142,8 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         old = tasks.get(run_id)
         if old and not old.done():
             return old
+        if sum(not t.done() for t in tasks.values()) >= settings.limits.max_active_runs:
+            raise HTTPException(429, f"too many active runs (limit {settings.limits.max_active_runs})")
         tasks[run_id] = asyncio.create_task(o().execute(run_id))
         return tasks[run_id]
 
@@ -134,6 +173,8 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
 
     @app.post("/runs", status_code=202, dependencies=[Depends(auth)])
     async def create_run(body: GoalIn):
+        if sum(not t.done() for t in tasks.values()) >= settings.limits.max_active_runs:
+            raise HTTPException(429, f"too many active runs (limit {settings.limits.max_active_runs})")
         run_id = o().start(body.goal)
         launch(run_id)
         return {"run_id": run_id, "status": "running"}
@@ -195,6 +236,15 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         launch(run_id)
         return {"run_id": run_id, "step_id": step_id, "answered": True}
 
+    @app.post("/runs/{run_id}/steps/{step_id}/steer", dependencies=[Depends(auth)])
+    async def steer(run_id: str, step_id: str, body: SteerIn):
+        run_or_404(run_id)
+        try:
+            interrupted = o().steer(run_id, step_id, body.note, by=body.by)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"run_id": run_id, "step_id": step_id, "interrupted": interrupted}
+
     @app.post("/runs/{run_id}/resume", status_code=202, dependencies=[Depends(auth)])
     async def resume(run_id: str):
         run_or_404(run_id)
@@ -253,6 +303,24 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
                 card = sign_card(card, f.read(), kid=os.environ.get("ORCHESTRATOR_CARD_KEY_ID", "card-key-1"))
         return card
 
+    @app.get("/.well-known/jwks.json")
+    def jwks():
+        """Public keys for our signed Agent Card. ORCHESTRATOR_CARD_PUBLIC_KEYS="kid=path.pub,..." adds older
+        keys during a rotation: publish old and new, sign with the new one, then drop the old one."""
+        from .cards import public_jwk
+        keys = []
+        key_file = os.environ.get("ORCHESTRATOR_CARD_KEY_FILE")
+        if key_file:
+            with open(key_file, "rb") as f:
+                keys.append(public_jwk(f.read(), os.environ.get("ORCHESTRATOR_CARD_KEY_ID", "card-key-1")))
+        for item in filter(None, os.environ.get("ORCHESTRATOR_CARD_PUBLIC_KEYS", "").split(",")):
+            kid, _, path = item.partition("=")
+            with open(path.strip(), "rb") as f:
+                keys.append(public_jwk(f.read(), kid.strip()))
+        if not keys:
+            raise HTTPException(404, "this orchestrator does not sign its card")
+        return {"keys": keys}
+
     def task_view(run_id: str) -> dict:
         run = run_view(run_id)
         state = A2A_STATE.get(run["status"], "TASK_STATE_WORKING")
@@ -273,7 +341,12 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
     @app.post("/a2a", dependencies=[Depends(auth)])
     async def a2a(request: Request):
         try:
-            body = await request.json()
+            raw = await request.body()
+            if len(raw) > MAX_BODY:
+                raise ValueError("too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
         except ValueError:
             return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
         rid, method, params = body.get("id"), body.get("method"), body.get("params") or {}

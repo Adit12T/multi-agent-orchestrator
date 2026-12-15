@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """The orchestrator: route -> plan -> schedule (parallel DAG) -> verify each step -> synthesize.
 
 Durability: every stage writes its result to the store before the next stage reads it. ``execute`` is
@@ -10,6 +12,9 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import os
+import socket
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -25,6 +30,10 @@ from .store import Store
 from .workers import Brief, Worker, build_worker
 
 log = logging.getLogger(__name__)
+class RunBusy(RuntimeError):
+    """Another process holds the run's lease."""
+
+
 DONE = {StepStatus.SUCCEEDED, StepStatus.FAILED, StepStatus.SKIPPED, StepStatus.DENIED}
 
 
@@ -46,6 +55,9 @@ class Orchestrator:
         self._global = asyncio.Semaphore(settings.limits.max_parallel)
         self._per_worker = {n: asyncio.Semaphore(w.max_parallel) for n, w in self.worker_cfg.items()}
         self._run_locks: dict[str, asyncio.Lock] = {}
+        self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._step_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._steered: set[tuple[str, str]] = set()
 
     # events -----------------------------------------------------------------------------------------
     def emit(self, run_id: str, type_: str, step_id: str | None = None, **data: Any) -> None:
@@ -87,6 +99,31 @@ class Orchestrator:
         self.store.answer(run_id, step_id, text.strip(), by)
         self.emit(run_id, "input_answered", step_id, by=by)
 
+    def steer(self, run_id: str, step_id: str, note: str, by: str = "user") -> bool:
+        """Add guidance for a step. A running attempt in this process is stopped and starts again with it.
+
+        Returns True when a running attempt was interrupted. Steps on workers with external actions are not
+        interrupted while running (that could repeat a side effect); their guidance applies to the next attempt.
+        """
+        steps = self.store.steps(run_id)
+        if step_id not in steps:
+            raise ValueError(f"unknown step {step_id}")
+        rec = steps[step_id]
+        if rec.status in (StepStatus.SUCCEEDED, StepStatus.SKIPPED, StepStatus.DENIED):
+            raise ValueError(f"step {step_id} is {rec.status.value}; fork the run from it instead")
+        note = note.strip()
+        if not note:
+            raise ValueError("guidance is empty")
+        key = (run_id, step_id)
+        task = self._step_tasks.get(key)
+        interrupt = (rec.status == StepStatus.RUNNING and task is not None and not task.done()
+                     and not self.worker_cfg[rec.worker].capabilities.external_action)
+        self.emit(run_id, "step_steered", step_id, note=note[:2000], by=by, interrupted=interrupt)
+        if interrupt:
+            self._steered.add(key)
+            task.cancel()
+        return interrupt
+
     def fork(self, run_id: str, from_step: str | None = None) -> str:
         """New run with the same goal and plan. Steps before ``from_step`` keep their results (time travel)."""
         src = self.store.run(run_id)
@@ -118,27 +155,65 @@ class Orchestrator:
             run = self.store.run(run_id)
             if run is None:
                 raise ValueError(f"unknown run {run_id}")
-            self.store.update_run(run_id, status=RunStatus.RUNNING, error=None)
-            budget = Budget(self.settings.budget, self.settings.limits.max_steps, run["usd"] or 0.0,
-                            run["tokens"] or 0)
-            budget.steps = sum(r.attempt for r in self.store.steps(run_id).values())
-            with telemetry.span(f"invoke_workflow {run_id}", attributes={
-                    "gen_ai.operation.name": "invoke_workflow", "orchestrator.run_id": run_id}) as sp:
-                try:
-                    status = await self._execute(run_id, run["goal"], budget)
-                except asyncio.CancelledError:
-                    self._save_cost(run_id, budget)
-                    self.store.update_run(run_id, status=RunStatus.FAILED, error="cancelled")
-                    self.emit(run_id, "run_cancelled")
-                    raise
-                except Exception as exc:
-                    log.exception("run %s failed", run_id)
-                    self._save_cost(run_id, budget)
-                    self.store.update_run(run_id, status=RunStatus.FAILED, error=str(exc)[:500])
-                    self.emit(run_id, "run_failed", error=str(exc)[:500])
-                    return RunStatus.FAILED
-                telemetry.set_attrs(sp, {"orchestrator.status": status.value, "orchestrator.cost_usd": budget.usd})
-                return status
+            ttl = self.settings.limits.lease_ttl_s
+            self._take_over_dead_local_lease(run_id)
+            if not self.store.acquire_lease(run_id, self.owner, ttl):
+                raise RunBusy(f"run {run_id} is being executed by {self.store.lease_owner(run_id)}")
+            main = asyncio.current_task()
+
+            async def keep_lease() -> None:
+                while True:
+                    await asyncio.sleep(ttl / 3)
+                    if not self.store.renew_lease(run_id, self.owner, ttl):
+                        log.error("lost the lease on run %s; stopping", run_id)
+                        main.cancel()
+                        return
+            renewer = asyncio.create_task(keep_lease())
+            try:
+                return await self._execute_leased(run_id, run)
+            finally:
+                renewer.cancel()
+                self.store.release_lease(run_id, self.owner)
+
+    def _take_over_dead_local_lease(self, run_id: str) -> None:
+        """A lease held by a dead process on this host is released at once; other hosts wait for the TTL."""
+        owner = self.store.lease_owner(run_id)
+        if not owner:
+            return
+        host, _, rest = owner.partition(":")
+        pid = rest.partition(":")[0]
+        if host != socket.gethostname() or not pid.isdigit() or int(pid) == os.getpid():
+            return
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            self.store.release_lease(run_id, owner)
+            self.emit(run_id, "lease_recovered", previous_owner=owner)
+        except PermissionError:
+            pass                                   # the process exists (another user): keep waiting
+
+    async def _execute_leased(self, run_id: str, run: dict) -> RunStatus:
+        self.store.update_run(run_id, status=RunStatus.RUNNING, error=None)
+        budget = Budget(self.settings.budget, self.settings.limits.max_steps, run["usd"] or 0.0,
+                        run["tokens"] or 0)
+        budget.steps = sum(r.attempt for r in self.store.steps(run_id).values())
+        with telemetry.span(f"invoke_workflow {run_id}", attributes={
+                "gen_ai.operation.name": "invoke_workflow", "orchestrator.run_id": run_id}) as sp:
+            try:
+                status = await self._execute(run_id, run["goal"], budget)
+            except asyncio.CancelledError:
+                self._save_cost(run_id, budget)
+                self.store.update_run(run_id, status=RunStatus.FAILED, error="cancelled")
+                self.emit(run_id, "run_cancelled")
+                raise
+            except Exception as exc:
+                log.exception("run %s failed", run_id)
+                self._save_cost(run_id, budget)
+                self.store.update_run(run_id, status=RunStatus.FAILED, error=str(exc)[:500])
+                self.emit(run_id, "run_failed", error=str(exc)[:500])
+                return RunStatus.FAILED
+            telemetry.set_attrs(sp, {"orchestrator.status": status.value, "orchestrator.cost_usd": budget.usd})
+            return status
 
     def _save_cost(self, run_id: str, budget: Budget) -> None:
         self.store.update_run(run_id, usd=round(budget.usd, 6), tokens=budget.tokens)
@@ -209,11 +284,19 @@ class Orchestrator:
                 for sid in ready:
                     running[sid] = asyncio.create_task(
                         self._step(run_id, plan, by_id[sid], steps, difficulty, budget, guard))
+                    self._step_tasks[(run_id, sid)] = running[sid]
             if not running:
                 break
             done, _ = await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
             for sid in [s for s, t in running.items() if t in done]:
                 task = running.pop(sid)
+                self._step_tasks.pop((run_id, sid), None)
+                if task.cancelled():
+                    if (run_id, sid) in self._steered:          # steered: run the step again with the guidance
+                        self._steered.discard((run_id, sid))
+                        self._set(self.store.steps(run_id)[sid], StepStatus.PENDING)
+                        continue
+                    raise asyncio.CancelledError()
                 exc = task.exception()
                 if isinstance(exc, BudgetExceeded):
                     budget_hit = budget_hit or str(exc)
@@ -241,9 +324,11 @@ class Orchestrator:
                 if rec and rec.result:
                     context.append({"step": d, "summary": rec.result.summary, "untrusted": bool(taint[d])})
         key = hashlib.sha256(f"{run_id}:{task.id}".encode()).hexdigest()[:32]
+        guidance = [e["data"].get("note", "") for e in self.store.events(run_id)
+                    if e["type"] == "step_steered" and e["step_id"] == task.id]
         return Brief(run_id=run_id, step_id=task.id, objective=task.objective, output_format=task.output_format,
                      success_criteria=task.success_criteria, boundaries=task.boundaries, goal=plan.goal,
-                     context=context, idempotency_key=key)
+                     context=context, guidance=guidance, idempotency_key=key)
 
     async def _step(self, run_id: str, plan: Plan, task: TaskSpec, steps: dict[str, StepRecord],
                     difficulty: str, budget: Budget, guard: RepetitionGuard) -> None:

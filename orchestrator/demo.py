@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Offline demo: a scripted model and canned workers, so the whole flow runs with no model and no keys.
 
 Scenario: production incident triage. Four read-only workers investigate in parallel. One of them reads the

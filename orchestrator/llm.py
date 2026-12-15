@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Model calls. The orchestrator speaks the OpenAI chat-completions API over plain HTTP.
 
 Point ``llm.base_url`` at llm-gateway-otel: the gateway then does provider fallback, daily budgets and

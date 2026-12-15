@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Workers and the gateway client against mocked HTTP servers (respx): A2A v1.0, local-rag, llm-gateway-otel."""
 import json
 import sys
@@ -105,6 +107,10 @@ async def test_local_rag_stream_is_assembled():
 
 async def test_command_worker_runs_without_a_shell_and_hides_keys(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value-123456")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db/x")
+    from orchestrator.workers import command_env
+    env = command_env(["EXTRA_OK"])
+    assert "DATABASE_URL" not in env and "OPENAI_API_KEY" not in env and "PATH" in env
     code = "import os,sys; print('got:', sys.argv[1][:20], '|key' if os.environ.get('OPENAI_API_KEY') else '|nokey')"
     cfg = WorkerConfig(name="cli", type="command", command=[sys.executable, "-c", code, "{brief}"],
                        description="d", timeout_s=10)

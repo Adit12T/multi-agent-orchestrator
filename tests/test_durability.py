@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Crash, resume, fork, audit chain. The SIGKILL test kills a real process in the middle of a run."""
 import asyncio
 import os

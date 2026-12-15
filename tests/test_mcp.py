@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """MCP both ways: the orchestrator as an MCP server (in memory and over HTTP), and MCP tools as workers."""
 import os
 import socket

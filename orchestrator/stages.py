@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """The four model-driven stages: router, planner, verifier, synthesizer.
 
 Each stage asks for schema-checked JSON. Each has a deterministic fallback, so a weak local model

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Benchmark: the orchestrator with a real local model, three task families, several configurations.
 
 Workers with private data are deterministic fixtures (inventory, pricing, shipping), so grading is exact.

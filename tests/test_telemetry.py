@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Spans follow the GenAI conventions: invoke_workflow > plan / invoke_agent > chat, all in one trace."""
 import pytest
 

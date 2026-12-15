@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """OpenTelemetry spans named after the GenAI semantic conventions (Development status).
 
 invoke_workflow <run>  ->  plan  ->  invoke_agent <worker>  ->  chat <model>

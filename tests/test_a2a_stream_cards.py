@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Orchestrator-to-orchestrator over A2A with SSE streaming and a signed, pinned Agent Card."""
 import os
 import socket

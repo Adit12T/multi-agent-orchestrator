@@ -24,12 +24,15 @@ All rows are checked by the test suite or by CI. Run them yourself with `python 
 
 | Check | Result |
 |---|---|
-| Test suite | 60 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
+| Test suite | 73 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
 | Crash and resume | A real process is killed with SIGKILL while a step runs. After resume, the finished step does not run again, the interrupted step runs with the same idempotency key, and the run succeeds |
 | Parallel steps | Independent steps run at the same time (4 parallel `invoke_agent` spans in the trace below); per-worker and global concurrency limits hold |
 | Rule of Two | A step that holds untrusted input + private data + external action waits for approval; denial skips the steps that depend on it |
 | Audit log | Events are hash-chained per run; a changed event is detected |
 | A2A interop | One orchestrator calls another over A2A: `SendMessage`, `SendStreamingMessage` (progress arrives live as `step_progress` events), and a signed Agent Card checked against a pinned key; a wrong key refuses the agent |
+| Security | CSRF (cross-site request forgery) and DNS-rebinding requests refused, body limit, security headers, no public bind without a key, HMAC audit chain that a database-only attacker cannot rebuild, JWKS key rotation for Agent Cards, environment allowlist for CLI agents; `pip-audit` finds no known vulnerabilities. See [SECURITY.md](SECURITY.md) |
+| One executor per run | A second process cannot execute a running run (lease); a dead process's lease is taken over at once on the same host, after the TTL elsewhere |
+| Steering | Guidance for a running step stops the attempt and starts it again with the guidance; side-effecting steps are not interrupted |
 | Worker questions | An A2A worker in `TASK_STATE_INPUT_REQUIRED` pauses the run (`waiting_input`); the answer continues the same remote task (`taskId`, `contextId`) |
 | MCP | `run_goal` / `get_run` over MCP, in memory and over Streamable HTTP with the API key; MCP tools work as workers (fixed argument or model-filled arguments) |
 | Sandbox | Generated Python runs in Docker with no network, read-only root, user 65534, all capabilities dropped; a timeout kills the container |
@@ -65,6 +68,8 @@ The demo workers are canned and the demo model is scripted, so the demo shows th
 | Sandbox | `sandbox` workers: the model writes a script, Docker runs it with no network and no host files | Generated code must not reach secrets or the network |
 | Signed Agent Cards | Pin a worker's public key; its card must carry a valid JWS signature; our own card is signed with `ORCHESTRATOR_CARD_KEY_FILE` | Stops an agent that pretends to be another |
 | PostgreSQL | `store.path: postgresql://...` for several orchestrator hosts; SQLite stays the default | One host is not always enough |
+| Steering | Add guidance to a step while it runs (dashboard, API, CLI); the attempt restarts with it | Fix a wrong direction without a new run |
+| Leases | One process executes a run at a time, also across hosts; renewal every TTL/3 | Safe resume with several orchestrator hosts |
 | Secrets | Keys come only from environment variables; credential patterns are redacted from the event log, prompts and spans; command workers do not get `*_API_KEY`, `*_TOKEN`, `*_SECRET` variables | Never publish secrets |
 
 ## Quick start (offline demo)
@@ -183,9 +188,11 @@ goals the router marks `hard`. The gateway does the provider fallback for each a
 | `GET /runs/{id}/stream` | Events as Server-Sent Events |
 | `POST /runs/{id}/steps/{step}/decision` `{"approve": true, "reason": ""}` | Approve or deny a gated step; the run continues |
 | `POST /runs/{id}/steps/{step}/input` `{"answer": "..."}` | Answer a worker's question; the run continues |
+| `POST /runs/{id}/steps/{step}/steer` `{"note": "..."}` | Add guidance; a running attempt restarts with it |
 | `POST /runs/{id}/resume`, `/fork` `{"from_step": "b"}`, `/cancel` | Continue, time-travel, stop |
 | `GET /artifacts/sha256:...` | Full output of a step that was too large to pass on |
 | `GET /.well-known/agent-card.json`, `POST /a2a` | A2A Agent Card (signed when a key is set) and JSON-RPC endpoint (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) |
+| `GET /.well-known/jwks.json` | Public keys of our signed Agent Card (old and new during a rotation) |
 | `/mcp/` | MCP server (Streamable HTTP): `run_goal`, `get_run` |
 | `GET /` | Dashboard |
 
@@ -197,6 +204,7 @@ Set `ORCHESTRATOR_API_KEY` to require `Authorization: Bearer <key>` (not on `/he
 mao run "goal"                 run a goal and print events
 mao approve RUN STEP [--deny]  decide a gated step, then continue the run
 mao answer RUN STEP "text"     answer a worker's question, then continue the run
+mao steer RUN STEP "note"      add guidance for a step
 mao mcp                        MCP server over stdio (Claude Desktop, IDEs)
 mao resume RUN                 continue a run after a crash or a restart
 mao fork RUN --from-step STEP  new run; steps before STEP keep their results
@@ -287,11 +295,11 @@ Run it with your own models: `python -m bench.run --base-url http://127.0.0.1:11
 
 ## Limits and roadmap
 
-- A run executes in one process at a time (a per-run lock in that process). Two hosts must not resume the
-  same run at once.
-- No mid-flight steering: the orchestrator cannot change the brief of a worker that is already running.
-- Signed cards: the canonical form equals RFC 8785 for cards without floating-point numbers. Keys are
-  pinned per worker; there is no key rotation through JWKS (JSON Web Key Set) yet.
+- Steering restarts the step's attempt; it does not change the brief inside a remote agent that is
+  already running. Only the process that runs the step can interrupt it (API and dashboard; the CLI saves
+  the guidance for the next attempt).
+- Signed cards: the canonical form equals RFC 8785 for cards without floating-point numbers.
+- Approvals carry the name the caller sends; one API key means one identity. See [SECURITY.md](SECURITY.md).
 - Benchmark numbers come from a 1.5B model on a CPU. Run `python -m bench.run` with your own models.
 
 ## Research behind the design
@@ -309,4 +317,6 @@ Run it with your own models: `python -m bench.run --base-url http://127.0.0.1:11
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Every source file carries an
+`SPDX-License-Identifier: Apache-2.0` header. Dependencies and their licenses are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (all permissive, except the optional `psycopg`, LGPL-3.0).

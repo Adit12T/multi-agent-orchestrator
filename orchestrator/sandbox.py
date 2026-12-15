@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Sandboxed code execution: a model writes a short script, Docker runs it in a locked-down container.
 
 Container settings: no network (unless the worker sets ``network: true``, which also marks it as an
@@ -32,8 +34,8 @@ class Script(BaseModel):
     code: str = Field(min_length=1, max_length=20000)
 
 
-def docker_argv(cfg: WorkerConfig, name: str, language: str, runtime: str = "docker") -> list[str]:
-    argv = [runtime, "run", "--rm", "-i", "--name", name,
+def docker_argv(cfg: WorkerConfig, name: str, language: str, runtime: str | None = None) -> list[str]:
+    argv = [runtime or cfg.runtime, "run", *cfg.runtime_args, "--rm", "-i", "--name", name,
             "--read-only", "--tmpfs", "/work:rw,size=64m,exec",
             "--tmpfs", "/tmp:rw,size=64m",  # noqa: S108 - a tmpfs inside the container, not a host path
             "--memory", cfg.memory, "--memory-swap", cfg.memory, "--cpus", cfg.cpus, "--pids-limit", "128",
@@ -45,9 +47,9 @@ def docker_argv(cfg: WorkerConfig, name: str, language: str, runtime: str = "doc
 
 
 class SandboxWorker(Worker):
-    def __init__(self, cfg: WorkerConfig, llm: LLM, runtime: str = "docker"):
+    def __init__(self, cfg: WorkerConfig, llm: LLM, runtime: str | None = None):
         super().__init__(cfg)
-        self.llm, self.runtime = llm, runtime
+        self.llm, self.runtime = llm, runtime or cfg.runtime
 
     async def run(self, brief: Brief) -> WorkerResult:
         if not shutil.which(self.runtime):

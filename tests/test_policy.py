@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 from conftest import make, task, w
 from orchestrator.config import PolicyConfig, WorkerConfig
 from orchestrator.models import Plan, RunStatus, StepStatus

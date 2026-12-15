@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Command line: mao run | resume | approve | show | events | fork | runs | serve | check | demo"""
 from __future__ import annotations
 
@@ -98,6 +100,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("step_id")
     p.add_argument("text")
     p.add_argument("--no-resume", action="store_true")
+    p = sub.add_parser("steer", help="add guidance for a step (applies to its next attempt)")
+    p.add_argument("run_id")
+    p.add_argument("step_id")
+    p.add_argument("note")
     p = sub.add_parser("show", help="status, steps and answer of a run")
     p.add_argument("run_id")
     p = sub.add_parser("events", help="the event log of a run (JSON lines)")
@@ -109,6 +115,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("serve", help="start the API, A2A endpoint and dashboard")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8200)
+    p.add_argument("--insecure-no-auth", action="store_true", help="allow a non-loopback host without an API key")
     sub.add_parser("check", help="validate the config and reach every worker")
     sub.add_parser("mcp", help="serve run_goal / get_run as an MCP server over stdio (Claude Desktop, IDEs)")
     sub.add_parser("demo", help="offline demo: incident triage with a Rule-of-Two approval")
@@ -123,6 +130,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if a.cmd == "serve":
         import uvicorn
+        loopback = a.host in ("127.0.0.1", "localhost", "::1")
+        if not loopback and not os.environ.get("ORCHESTRATOR_API_KEY") and not a.insecure_no_auth:
+            sys.exit(f"refusing to listen on {a.host} without ORCHESTRATOR_API_KEY "
+                     "(anyone on the network could start runs); set a key, or pass --insecure-no-auth")
 
         from .api import create_app
         uvicorn.run(create_app(_settings(a.config)), host=a.host, port=a.port)
@@ -162,6 +173,10 @@ def main(argv: list[str] | None = None) -> None:
                 return 0
             await orch.execute(a.run_id)
             return _report(orch, a.run_id)
+        if a.cmd == "steer":
+            orch.steer(a.run_id, a.step_id, a.note, by=os.environ.get("USER", "cli"))
+            print("guidance saved; a running attempt is interrupted only by the server that runs it (API/dashboard)")
+            return 0
         if a.cmd == "fork":
             new_id = orch.fork(a.run_id, a.from_step)
             print(f"run {new_id} (fork of {a.run_id})")

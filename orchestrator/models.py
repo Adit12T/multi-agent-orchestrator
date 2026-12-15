@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Typed records that move between the orchestrator stages."""
 from __future__ import annotations
 

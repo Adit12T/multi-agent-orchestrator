@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """A worker asks a question (A2A TASK_STATE_INPUT_REQUIRED); the user answers; the same remote task continues."""
 import json
 

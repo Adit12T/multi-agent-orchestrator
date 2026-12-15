@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """The same durability guarantees on PostgreSQL. Set MAO_TEST_PG_URL to run (CI starts a Postgres service)."""
 import asyncio
 import os

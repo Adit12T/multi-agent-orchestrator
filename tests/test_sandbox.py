@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Sandboxed code execution. The Docker tests run where Docker is available (CI has it)."""
 import shutil
 import subprocess
@@ -27,6 +29,11 @@ def test_container_is_locked_down():
     assert argv[argv.index("--network") + 1] == "none"
     assert argv[-3:] == ["python:3.12-slim", "python", "-"]
     assert "-v" not in argv and "--volume" not in argv            # nothing from the host is mounted
+
+
+def test_hardened_runtime_args():
+    argv = docker_argv(cfg(runtime="podman", runtime_args=["--runtime=runsc"]), "n", "python")
+    assert argv[:3] == ["podman", "run", "--runtime=runsc"]
 
 
 def test_network_access_marks_the_worker_as_external_action():

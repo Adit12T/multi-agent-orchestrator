@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -128,6 +129,15 @@ async function refresh() {
         refresh();
       };
       c5.append(q);
+    }
+    if (["running", "pending", "awaiting_input", "failed"].includes(s.status) && run.status !== "succeeded") {
+      const g = el("button", "Steer"); g.title = "Add guidance; a running attempt restarts with it";
+      g.onclick = async () => {
+        const note = prompt("Guidance for step " + t.id); if (!note) return;
+        await api(`/runs/${current}/steps/${t.id}/steer`, {method: "POST", body: JSON.stringify({note, by: "dashboard"})});
+        refresh();
+      };
+      c5.append(g);
     }
     if (s.status === "awaiting_approval") {
       const a = el("button", "Approve", "ok"); a.onclick = () => decide(t.id, true);

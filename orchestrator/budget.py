@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Per-run budget: US dollars, tokens, wall-clock time and step count."""
 from __future__ import annotations
 

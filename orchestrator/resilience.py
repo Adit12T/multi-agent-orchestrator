@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Aditya Tripathi
 """Retries for transient errors, a circuit breaker per worker, and a repetition guard."""
 from __future__ import annotations
 
