@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Aditya Tripathi" }]
 dependencies = [
   "fastapi>=0.115",
-  "uvicorn>=0.30",
+  "uvicorn>=0.56.0",
   "httpx>=0.27",
   "pydantic>=2.7",
   "pyyaml>=6.0.4",
