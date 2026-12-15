@@ -23,7 +23,7 @@
   .runs div:hover, .runs div.sel { background:var(--bg); border-color:var(--line) }
   .goal { white-space:nowrap; overflow:hidden; text-overflow:ellipsis } .mute { color:var(--mute); font-size:12px }
   .badge { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; background:var(--bg) }
-  .succeeded,.done { color:var(--ok) } .failed,.denied,.budget_exceeded { color:var(--bad) } .awaiting_approval,.waiting_approval,.partial { color:var(--wait) }
+  .succeeded,.done { color:var(--ok) } .failed,.denied,.budget_exceeded { color:var(--bad) } .awaiting_approval,.waiting_approval,.awaiting_input,.waiting_input,.partial { color:var(--wait) }
   .running,.pending { color:var(--run) } .skipped { color:var(--skip) }
   table { width:100%; border-collapse:collapse } td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top }
   pre { white-space:pre-wrap; word-break:break-word; background:var(--bg); padding:10px; border-radius:8px; margin:0 }
@@ -119,6 +119,16 @@ async function refresh() {
     tr.append(el("td", t.worker), el("td", t.deps.join(", ") || "-"));
     const c4 = el("td"); c4.append(el("span", s.status, "badge " + s.status)); if (s.error) c4.append(el("div", s.error, "mute")); tr.append(c4);
     const c5 = el("td");
+    if (s.status === "awaiting_input") {
+      c4.append(el("div", "Question: " + (s.question || ""), "awaiting_approval"));
+      const q = el("button", "Answer", "ok");
+      q.onclick = async () => {
+        const answer = prompt(s.question || "Answer"); if (!answer) return;
+        await api(`/runs/${current}/steps/${t.id}/input`, {method: "POST", body: JSON.stringify({answer, by: "dashboard"})});
+        refresh();
+      };
+      c5.append(q);
+    }
     if (s.status === "awaiting_approval") {
       const a = el("button", "Approve", "ok"); a.onclick = () => decide(t.id, true);
       const d = el("button", "Deny", "bad"); d.onclick = () => decide(t.id, false); c5.append(a, d);

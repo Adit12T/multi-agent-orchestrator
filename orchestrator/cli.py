@@ -64,10 +64,13 @@ async def _with(settings: Settings, fn, quiet: bool = False):
 def _report(orch: Orchestrator, run_id: str) -> int:
     run = orch.store.run(run_id)
     print(f"\nrun {run_id}: {run['status']}  (usd {run['usd']:.4f}, tokens {run['tokens']})")
-    if run["status"] == RunStatus.WAITING_APPROVAL.value:
+    if run["status"] in (RunStatus.WAITING_APPROVAL.value, RunStatus.WAITING_INPUT.value):
         for sid, rec in orch.store.steps(run_id).items():
             if rec.status.value == "awaiting_approval":
                 print(f"  waiting: {sid}  ->  mao approve {run_id} {sid}   |   mao approve {run_id} {sid} --deny")
+            elif rec.status.value == "awaiting_input":
+                q = (orch.store.get_input(run_id, sid) or {}).get("question")
+                print(f"  question from {sid}: {q}\n    ->  mao answer {run_id} {sid} \"your answer\"")
         return 3
     if run["final"]:
         print("\n" + run["final"])
@@ -90,6 +93,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--deny", action="store_true")
     p.add_argument("--reason", default="")
     p.add_argument("--no-resume", action="store_true")
+    p = sub.add_parser("answer", help="answer a question a worker asked, then continue the run")
+    p.add_argument("run_id")
+    p.add_argument("step_id")
+    p.add_argument("text")
+    p.add_argument("--no-resume", action="store_true")
     p = sub.add_parser("show", help="status, steps and answer of a run")
     p.add_argument("run_id")
     p = sub.add_parser("events", help="the event log of a run (JSON lines)")
@@ -102,6 +110,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8200)
     sub.add_parser("check", help="validate the config and reach every worker")
+    sub.add_parser("mcp", help="serve run_goal / get_run as an MCP server over stdio (Claude Desktop, IDEs)")
     sub.add_parser("demo", help="offline demo: incident triage with a Rule-of-Two approval")
     a = ap.parse_args(argv)
 
@@ -120,6 +129,16 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     settings = _settings(a.config)
+    if a.cmd == "mcp":
+        from .mcp_bridge import build_mcp_server
+        holder: dict[str, Orchestrator] = {}
+
+        def get() -> Orchestrator:
+            if "o" not in holder:
+                holder["o"] = Orchestrator(settings)
+            return holder["o"]
+        build_mcp_server(get).run("stdio")
+        return
     if a.cmd == "check":
         sys.exit(asyncio.run(_check(settings)))
 
@@ -133,6 +152,12 @@ def main(argv: list[str] | None = None) -> None:
             return _report(orch, a.run_id)
         if a.cmd == "approve":
             orch.approve(a.run_id, a.step_id, not a.deny, by=os.environ.get("USER", "cli"), reason=a.reason)
+            if a.no_resume:
+                return 0
+            await orch.execute(a.run_id)
+            return _report(orch, a.run_id)
+        if a.cmd == "answer":
+            orch.answer(a.run_id, a.step_id, a.text, by=os.environ.get("USER", "cli"))
             if a.no_resume:
                 return 0
             await orch.execute(a.run_id)

@@ -183,3 +183,12 @@ async def test_cancel_marks_the_run_failed(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await t
     assert orch.store.run(run_id)["error"] == "cancelled"
+
+
+async def test_side_effecting_worker_is_not_retried_after_rejection(tmp_path):
+    handler = brain({"goal": "g", "tasks": [task("a", "mailer")]}, verdict=lambda out: False)
+    orch, fakes = make(tmp_path, [w("mailer", external_action=True)], None, handler=handler,
+                       policy={"approve_external_actions": False})
+    run_id = await orch.run("g")
+    assert len(fakes["mailer"].calls) == 1          # one e-mail, not two
+    assert orch.store.steps(run_id)["a"].status == StepStatus.FAILED

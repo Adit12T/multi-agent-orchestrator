@@ -31,7 +31,7 @@ policy:
   verify_with_llm: true
 
 store:
-  path: data/orchestrator.db
+  path: ${DATABASE_URL:-data/orchestrator.db}   # or postgresql://user@host/db  (pip install .[postgres])
   artifacts: data/artifacts
 
 telemetry:
@@ -58,6 +58,29 @@ workers:
     url: ${DEBUG_AGENT_URL:-http://127.0.0.1:8301/a2a}
     description: Finds the class and line of a Java error and explains the root cause.
     capabilities: {private_data: true}
+
+  - name: edi
+    type: a2a
+    url: ${EDI_AGENT_URL:-http://127.0.0.1:8302/a2a}
+    stream: true                                   # SendStreamingMessage: progress shows up live
+    card_public_key_file: keys/edi-agent.pub       # refuse the agent unless its Agent Card is signed by this key
+    description: Compares a partner's EDI files between two environments.
+    capabilities: {private_data: true}
+
+  - name: runbooks
+    type: mcp                                      # one MCP tool; put mcp-guard in front of the MCP server
+    url: ${MCP_GUARD_URL:-http://127.0.0.1:8400/mcp}
+    tool: search_runbooks
+    argument: query                                # the brief goes into this argument; omit to let the model fill all
+    headers_env: {Authorization: MCP_GUARD_TOKEN}  # env var holds "Bearer <per-agent token>"
+    description: Searches the runbooks through mcp-guard.
+    capabilities: {private_data: true}
+
+  - name: compute
+    type: sandbox                                  # model writes a script; Docker runs it, no network, read-only
+    image: python:3.12-slim
+    timeout_s: 120
+    description: Runs a short Python program to calculate or transform data.
 
   - name: writer
     type: llm

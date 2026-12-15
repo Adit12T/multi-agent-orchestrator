@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
@@ -42,7 +43,14 @@ class Brief:
     context: list[dict] = field(default_factory=list)   # [{"step", "summary", "untrusted"}]
     feedback: str = ""
     idempotency_key: str = ""
+    remote_task_id: str | None = None   # continue this A2A task (after the user answered its question)
+    remote_context_id: str | None = None
     model_role: str = "worker"      # "escalate" after a rejection or for hard goals (llm workers only)
+    on_progress: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
+
+    def progress(self, text: str) -> None:
+        if self.on_progress and text:
+            self.on_progress(text[:500])
 
     def render(self, limit: int = 12000) -> str:
         parts = [f"Overall goal (for context only): {self.goal}" if self.goal else "",
@@ -99,6 +107,73 @@ class A2AWorker(Worker):
         super().__init__(cfg)
         self.client = client or httpx.AsyncClient(timeout=cfg.timeout_s)
         self.poll_s = poll_s
+        self._card_checked = False
+
+    async def check_card(self) -> None:
+        """With a pinned key: refuse to talk to the agent unless its Agent Card signature is valid."""
+        if self._card_checked or not self.cfg.card_public_key_file:
+            return
+        from .cards import CardError, verify_card
+        try:
+            card = await self.card()
+            with open(self.cfg.card_public_key_file, "rb") as f:
+                verify_card(card, f.read())
+        except (CardError, OSError, httpx.HTTPError, ValueError) as exc:
+            raise WorkerError(f"{self.cfg.name}: agent card not trusted: {exc}") from exc
+        self._card_checked = True
+
+    async def _stream(self, message: dict, brief: Brief) -> WorkerResult:
+        headers = {"A2A-Version": A2A_VERSION, "accept": "text/event-stream", **_headers(self.cfg)}
+        telemetry.inject(headers)
+        body = {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "SendStreamingMessage",
+                "params": {"message": message}}
+        task: dict = {}
+        artifacts: dict[str, dict] = {}
+        done = False
+        async with self.client.stream("POST", self.cfg.url, json=body, headers=headers) as r:
+            if r.status_code >= 400:
+                await r.aread()
+                raise _status_error(r, self.cfg.name)
+            data: list[str] = []
+            async for line in r.aiter_lines():
+                if line.startswith("data:"):
+                    data.append(line[5:].strip())
+                    continue
+                if line.strip() or not data:
+                    continue
+                ev, data = json.loads("\n".join(data)), []
+                if "error" in ev:
+                    err = ev["error"] or {}
+                    raise WorkerError(f"{self.cfg.name}: A2A error {err.get('code')}: {err.get('message')}")
+                res = ev.get("result") or {}
+                if "message" in res:
+                    return WorkerResult(summary="\n".join(_text_parts(res["message"].get("parts"))).strip())
+                if "task" in res:
+                    task = {**task, **res["task"]}
+                    for a in res["task"].get("artifacts") or []:
+                        artifacts[a.get("artifactId") or str(len(artifacts))] = a
+                if "statusUpdate" in res:
+                    su = res["statusUpdate"]
+                    task.update({"id": su.get("taskId", task.get("id")),
+                                 "contextId": su.get("contextId", task.get("contextId")), "status": su["status"]})
+                    brief.progress("\n".join(_text_parts((su["status"].get("message") or {}).get("parts"))))
+                if "artifactUpdate" in res:
+                    au = res["artifactUpdate"]
+                    a = au["artifact"]
+                    aid = a.get("artifactId") or str(len(artifacts))
+                    if au.get("append") and aid in artifacts:
+                        old = artifacts[aid]
+                        artifacts[aid] = {**old, "parts": old.get("parts", []) + a.get("parts", [])}
+                    else:
+                        artifacts[aid] = a
+                    brief.progress(f"artifact {a.get('name') or aid}")
+                if (task.get("status") or {}).get("state") in ({TERMINAL_OK} | TERMINAL_BAD | NEEDS_INPUT):
+                    done = True
+                    break
+        if not done:
+            raise WorkerError(f"{self.cfg.name}: stream ended before the task finished", retryable=True)
+        task["artifacts"] = list(artifacts.values())
+        return self._from_task(task)
 
     async def _rpc(self, method: str, params: dict) -> dict:
         headers = {"A2A-Version": A2A_VERSION, **_headers(self.cfg)}
@@ -126,8 +201,9 @@ class A2AWorker(Worker):
         state = status.get("state", "")
         status_text = "\n".join(_text_parts((status.get("message") or {}).get("parts")))
         if state in NEEDS_INPUT:
-            return WorkerResult(summary=status_text or "The agent asks for more input.", needs_input=status_text
-                                or "more input")
+            return WorkerResult(summary=status_text or "The agent asks for more input.",
+                                needs_input=status_text or "more input",
+                                data={"a2a_task_id": task.get("id"), "context_id": task.get("contextId")})
         if state in TERMINAL_BAD:
             raise WorkerError(f"{self.cfg.name}: task {state}: {status_text[:300]}")
         texts, sources = [], []
@@ -140,11 +216,19 @@ class A2AWorker(Worker):
                             data={"a2a_task_id": task.get("id"), "context_id": task.get("contextId")})
 
     async def run(self, brief: Brief) -> WorkerResult:
-        message = {"messageId": uuid.uuid4().hex, "role": "ROLE_USER", "parts": [{"text": brief.render()}],
+        text = brief.feedback if brief.remote_task_id and brief.feedback else brief.render()
+        message = {"messageId": uuid.uuid4().hex, "role": "ROLE_USER", "parts": [{"text": text}],
                    "metadata": {"idempotencyKey": brief.idempotency_key, "runId": brief.run_id,
                                 "stepId": brief.step_id}}
         if self.cfg.skill:
             message["metadata"]["skill"] = self.cfg.skill
+        if brief.remote_task_id:                 # A2A: a message with taskId continues that task
+            message["taskId"] = brief.remote_task_id
+            if brief.remote_context_id:
+                message["contextId"] = brief.remote_context_id
+        await self.check_card()
+        if self.cfg.stream:
+            return await self._stream(message, brief)
         result = await self._rpc("SendMessage", {"message": message})
         if "message" in result:
             return WorkerResult(summary="\n".join(_text_parts(result["message"].get("parts"))).strip())
@@ -252,6 +336,12 @@ class DemoWorker(Worker):
 
 
 def build_worker(cfg: WorkerConfig, llm: LLM) -> Worker:
+    if cfg.type == "sandbox":
+        from .sandbox import SandboxWorker
+        return SandboxWorker(cfg, llm)
+    if cfg.type == "mcp":
+        from .mcp_bridge import MCPToolWorker
+        return MCPToolWorker(cfg, llm)
     return {"a2a": lambda: A2AWorker(cfg), "local_rag": lambda: LocalRagWorker(cfg),
             "command": lambda: CommandWorker(cfg), "llm": lambda: LLMWorker(cfg, llm),
             "demo": lambda: DemoWorker(cfg)}[cfg.type]()

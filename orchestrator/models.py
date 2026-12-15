@@ -46,6 +46,7 @@ class StepStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_INPUT = "awaiting_input"    # the worker asked a question (A2A TASK_STATE_INPUT_REQUIRED)
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     SKIPPED = "skipped"
@@ -55,6 +56,7 @@ class StepStatus(StrEnum):
 class RunStatus(StrEnum):
     RUNNING = "running"
     WAITING_APPROVAL = "waiting_approval"
+    WAITING_INPUT = "waiting_input"
     SUCCEEDED = "succeeded"
     PARTIAL = "partial"          # finished, but some steps failed, were skipped or were denied
     FAILED = "failed"

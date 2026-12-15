@@ -77,6 +77,16 @@ class Orchestrator:
         self.store.decide(run_id, step_id, approve, by, reason)
         self.emit(run_id, "approval_decided", step_id, approved=approve, by=by, reason=reason)
 
+    def answer(self, run_id: str, step_id: str, text: str, by: str = "user") -> None:
+        """Answer the question a worker asked. The step runs again with the answer (same A2A task if any)."""
+        steps = self.store.steps(run_id)
+        if step_id not in steps or steps[step_id].status != StepStatus.AWAITING_INPUT:
+            raise ValueError(f"step {step_id} of run {run_id} is not waiting for input")
+        if not text.strip():
+            raise ValueError("answer is empty")
+        self.store.answer(run_id, step_id, text.strip(), by)
+        self.emit(run_id, "input_answered", step_id, by=by)
+
     def fork(self, run_id: str, from_step: str | None = None) -> str:
         """New run with the same goal and plan. Steps before ``from_step`` keep their results (time travel)."""
         src = self.store.run(run_id)
@@ -177,6 +187,10 @@ class Orchestrator:
                         for d in by_id[sid].deps):
                     steps[sid] = self._set(rec, StepStatus.SKIPPED, error="a step it depends on did not succeed")
                     self.emit(run_id, "step_skipped", sid, reason="dependency did not succeed")
+                elif rec.status == StepStatus.AWAITING_INPUT and sid not in running:
+                    asked = self.store.get_input(run_id, sid)
+                    if asked and asked.get("answer"):
+                        steps[sid] = self._set(rec, StepStatus.PENDING)
                 elif rec.status == StepStatus.AWAITING_APPROVAL and sid not in running:
                     decision = self.store.decision(run_id, sid)
                     if decision == "approved":
@@ -249,6 +263,12 @@ class Orchestrator:
                 self._set(rec, StepStatus.DENIED, error="denied by a human")
                 self.emit(run_id, "step_denied", task.id)
                 return
+        asked = self.store.get_input(run_id, task.id)
+        if asked and asked.get("answer"):
+            brief.feedback = f"You asked: {asked['question']}\nThe user answered: {asked['answer']}"
+            if rec.result and rec.result.data.get("a2a_task_id"):
+                brief.remote_task_id = rec.result.data["a2a_task_id"]
+                brief.remote_context_id = rec.result.data.get("context_id")
         if not guard.allow(cfg.name, brief.render()):
             self._set(rec, StepStatus.FAILED, error="repetition guard: same brief to the same worker again")
             self.emit(run_id, "step_failed", task.id, error="repetition guard")
@@ -256,7 +276,11 @@ class Orchestrator:
 
         if difficulty == "hard":
             brief.model_role = "escalate"
-        for _ in range(self.settings.limits.verifier_retries + 1):
+        brief.on_progress = lambda text: self.emit(run_id, "step_progress", task.id, text=text)
+        # A retry repeats the call. For a worker with side effects (e-mail, writes) that repeats the side effect,
+        # so its output is checked once and not retried (found by the benchmark: two e-mails per run).
+        tries = 1 if cfg.capabilities.external_action else self.settings.limits.verifier_retries + 1
+        for _ in range(tries):
             try:
                 budget.check()
                 budget.count_step()
@@ -275,8 +299,12 @@ class Orchestrator:
                 return
             budget.charge(result.usd, result.tokens)
             if result.needs_input:
-                self._set(rec, StepStatus.FAILED, result=result, error=f"worker asks: {result.needs_input}"[:500])
-                self.emit(run_id, "input_required", task.id, question=result.needs_input)
+                if asked and asked.get("answer") == result.needs_input:   # defensive: never loop on one answer
+                    self._set(rec, StepStatus.FAILED, error="worker asked again after the answer")
+                    return
+                self.store.ask(run_id, task.id, result.needs_input[:2000])
+                self._set(rec, StepStatus.AWAITING_INPUT, result=result, error=None)
+                self.emit(run_id, "input_required", task.id, worker=cfg.name, question=result.needs_input[:2000])
                 return
             artifact = None
             limit = self.settings.limits.summary_chars
@@ -335,11 +363,13 @@ class Orchestrator:
     async def _finish(self, run_id: str, plan: Plan, budget: Budget, budget_hit: str | None) -> RunStatus:
         steps = self.store.steps(run_id)
         waiting = [s for s, r in steps.items() if r.status == StepStatus.AWAITING_APPROVAL]
+        asking = [s for s, r in steps.items() if r.status == StepStatus.AWAITING_INPUT]
         self._save_cost(run_id, budget)
-        if waiting:
-            self.store.update_run(run_id, status=RunStatus.WAITING_APPROVAL)
-            self.emit(run_id, "run_waiting", steps=waiting)
-            return RunStatus.WAITING_APPROVAL
+        if waiting or asking:
+            status = RunStatus.WAITING_INPUT if asking else RunStatus.WAITING_APPROVAL
+            self.store.update_run(run_id, status=status)
+            self.emit(run_id, "run_waiting", steps=waiting + asking, approvals=waiting, questions=asking)
+            return status
         order = topo_order(plan) or [t.id for t in plan.tasks]
         parts, problems = [], []
         for sid in order:

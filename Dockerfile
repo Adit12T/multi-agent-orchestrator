@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY orchestrator ./orchestrator
-RUN pip install --no-cache-dir ".[otel]" \
+COPY bench ./bench
+RUN pip install --no-cache-dir ".[otel,mcp,postgres,cards]" \
  && useradd --create-home --uid 10001 mao \
  && mkdir -p /app/data && chown mao /app/data
 USER mao

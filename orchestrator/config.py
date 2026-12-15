@@ -37,19 +37,31 @@ class Capabilities(BaseModel):
 
 class WorkerConfig(BaseModel):
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,40}$")
-    type: str = Field(pattern="^(a2a|local_rag|command|llm|demo)$")
+    type: str = Field(pattern="^(a2a|local_rag|command|llm|sandbox|mcp|demo)$")
     description: str
     url: str | None = None
     command: list[str] | None = None
     workdir: str | None = None
     output_marker: str | None = None   # command workers: keep only stdout after the last line with this text
     skill: str | None = None
-    capabilities: Capabilities = Capabilities()
+    capabilities: Capabilities = Field(default_factory=Capabilities)
     timeout_s: float = 300
     max_parallel: int = Field(1, ge=1, le=32)
     require_approval: bool = False
     cache_ttl_s: float = Field(0, ge=0)     # > 0: reuse results of the same brief (read-only workers only)
     headers_env: dict[str, str] = Field(default_factory=dict)   # header name -> env var with its value
+    # a2a workers
+    stream: bool = False                      # use SendStreamingMessage (SSE) and report progress live
+    card_public_key_file: str | None = None   # pin a key: the worker's Agent Card must carry a valid signature
+    # sandbox workers: a model writes a script; Docker runs it with no network, read-only root, limits
+    image: str = "python:3.12-slim"
+    network: bool = False
+    memory: str = "512m"
+    cpus: str = "1"
+    # mcp workers: one tool on an MCP server (for example behind mcp-guard)
+    tool: str | None = None
+    argument: str | None = None          # put the brief in this argument; empty = a model fills all arguments
+    fixed_args: dict = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _needs_target(self) -> WorkerConfig:
@@ -57,6 +69,10 @@ class WorkerConfig(BaseModel):
             raise ValueError(f"worker {self.name}: type {self.type} needs url")
         if self.type == "command" and not self.command:
             raise ValueError(f"worker {self.name}: type command needs command")
+        if self.type == "mcp" and not (self.url and self.tool):
+            raise ValueError(f"worker {self.name}: type mcp needs url and tool")
+        if self.type == "sandbox" and self.network:
+            self.capabilities.external_action = True    # network access can send data out: gate it
         return self
 
 

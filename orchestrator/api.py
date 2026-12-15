@@ -4,6 +4,7 @@ REST    POST /runs, GET /runs/{id}, GET /runs/{id}/events, GET /runs/{id}/stream
         fork, cancel, artifacts
 A2A     GET /.well-known/agent-card.json, POST /a2a (JSON-RPC: SendMessage, GetTask, CancelTask), so the
         orchestrator can itself be a worker of a bigger system
+MCP     /mcp  (Streamable HTTP): tools run_goal and get_run, with the optional ``mcp`` package
 UI      GET /  (runs, plan DAG status, live events, approve / deny buttons, cost)
 
 Set ORCHESTRATOR_API_KEY to require ``Authorization: Bearer <key>`` on every route except /healthz,
@@ -12,6 +13,7 @@ the agent card and the dashboard page itself.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import os
@@ -30,10 +32,15 @@ from .engine import Orchestrator
 from .models import RunStatus
 
 FINAL = {s.value for s in (RunStatus.SUCCEEDED, RunStatus.PARTIAL, RunStatus.FAILED, RunStatus.BUDGET_EXCEEDED,
-                           RunStatus.WAITING_APPROVAL)}
+                           RunStatus.WAITING_APPROVAL, RunStatus.WAITING_INPUT)}
 A2A_STATE = {"running": "TASK_STATE_WORKING", "waiting_approval": "TASK_STATE_INPUT_REQUIRED",
+             "waiting_input": "TASK_STATE_INPUT_REQUIRED",
              "succeeded": "TASK_STATE_COMPLETED", "partial": "TASK_STATE_COMPLETED",
              "failed": "TASK_STATE_FAILED", "budget_exceeded": "TASK_STATE_FAILED"}
+
+
+STREAMED = {"routed", "plan_created", "step_started", "step_succeeded", "step_failed", "step_rejected",
+            "approval_required", "input_required", "run_finished"}
 
 
 class GoalIn(BaseModel):
@@ -46,6 +53,11 @@ class DecisionIn(BaseModel):
     by: str = Field("api", max_length=100)
 
 
+class AnswerIn(BaseModel):
+    answer: str = Field(min_length=1, max_length=8000)
+    by: str = Field("api", max_length=100)
+
+
 class ForkIn(BaseModel):
     from_step: str | None = None
 
@@ -54,11 +66,22 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
     tasks: dict[str, asyncio.Task] = {}
     holder: dict[str, Orchestrator] = {}
 
+    mcp_server = None
+    try:
+        from .mcp_bridge import build_mcp_server, transport_security
+        mcp_server = build_mcp_server(lambda: holder["o"], lambda run_id: launch(run_id))
+        mcp_app = mcp_server.streamable_http_app(streamable_http_path="/", transport_security=transport_security())
+    except ImportError:          # the MCP endpoint is optional: pip install .[mcp]
+        mcp_app = None
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         telemetry.setup(settings.telemetry.enabled, settings.telemetry.service_name)
         holder["o"] = orch or Orchestrator(settings)
-        yield
+        async with contextlib.AsyncExitStack() as stack:
+            if mcp_app is not None:
+                await stack.enter_async_context(mcp_server.session_manager.run())
+            yield
         for t in tasks.values():
             t.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
@@ -78,11 +101,12 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         if not hmac.compare_digest(got.encode(), key.encode()):
             raise HTTPException(401, "missing or wrong API key")
 
-    def launch(run_id: str) -> None:
+    def launch(run_id: str) -> asyncio.Task:
         old = tasks.get(run_id)
         if old and not old.done():
-            return
+            return old
         tasks[run_id] = asyncio.create_task(o().execute(run_id))
+        return tasks[run_id]
 
     def run_or_404(run_id: str) -> dict[str, Any]:
         run = o().store.run(run_id)
@@ -95,6 +119,9 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         steps = o().store.steps(run_id)
         run["steps"] = [s.model_dump(mode="json") for s in steps.values()]
         run["chain_ok"] = o().store.verify_chain(run_id)
+        for s in run["steps"]:
+            if s["status"] == "awaiting_input":
+                s["question"] = (o().store.get_input(run_id, s["step_id"]) or {}).get("question")
         return run
 
     @app.get("/healthz")
@@ -158,6 +185,16 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         launch(run_id)    # continue the run at once
         return {"run_id": run_id, "step_id": step_id, "approved": body.approve}
 
+    @app.post("/runs/{run_id}/steps/{step_id}/input", dependencies=[Depends(auth)])
+    async def give_input(run_id: str, step_id: str, body: AnswerIn):
+        run_or_404(run_id)
+        try:
+            o().answer(run_id, step_id, body.answer, by=body.by)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        launch(run_id)
+        return {"run_id": run_id, "step_id": step_id, "answered": True}
+
     @app.post("/runs/{run_id}/resume", status_code=202, dependencies=[Depends(auth)])
     async def resume(run_id: str):
         run_or_404(run_id)
@@ -200,7 +237,7 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
                            "human approval gates, and returns one answer.",
             "version": __version__,
             "supportedInterfaces": [{"url": f"{base}/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
-            "capabilities": {"streaming": False, "pushNotifications": False},
+            "capabilities": {"streaming": True, "pushNotifications": False},
             "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/markdown"],
             "skills": [{"id": "run_goal", "name": "Run a goal",
                         "description": "Orchestrate the configured workers to complete a goal.",
@@ -209,6 +246,11 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         if os.environ.get("ORCHESTRATOR_API_KEY"):
             card["securitySchemes"] = {"bearer": {"httpAuthSecurityScheme": {"scheme": "bearer"}}}
             card["securityRequirements"] = [{"schemes": {"bearer": {"list": []}}}]
+        key_file = os.environ.get("ORCHESTRATOR_CARD_KEY_FILE")
+        if key_file:                         # sign the card so callers can pin our public key
+            from .cards import sign_card
+            with open(key_file, "rb") as f:
+                card = sign_card(card, f.read(), kid=os.environ.get("ORCHESTRATOR_CARD_KEY_ID", "card-key-1"))
         return card
 
     def task_view(run_id: str) -> dict:
@@ -217,8 +259,12 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         task: dict[str, Any] = {"id": run_id, "contextId": run_id, "status": {"state": state}}
         if state == "TASK_STATE_INPUT_REQUIRED":
             waiting = [s["step_id"] for s in run["steps"] if s["status"] == "awaiting_approval"]
-            task["status"]["message"] = {"messageId": uuid.uuid4().hex, "role": "ROLE_AGENT", "parts": [
-                {"text": f"Human approval needed for steps {', '.join(waiting)}. Use the orchestrator API."}]}
+            asks = [f"{s['step_id']}: {(o().store.get_input(run_id, s['step_id']) or {}).get('question')}"
+                    for s in run["steps"] if s["status"] == "awaiting_input"]
+            text = (f"Human approval needed for steps {', '.join(waiting)}. " if waiting else "") + \
+                   (f"Questions: {' | '.join(asks)}. " if asks else "") + "Use the orchestrator API."
+            task["status"]["message"] = {"messageId": uuid.uuid4().hex, "role": "ROLE_AGENT",
+                                         "parts": [{"text": text}]}
         if run.get("final"):
             task["artifacts"] = [{"artifactId": f"{run_id}-final", "name": "answer",
                                   "parts": [{"text": run["final"], "mediaType": "text/markdown"}]}]
@@ -248,6 +294,37 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
             except TimeoutError:
                 pass
             return {"jsonrpc": "2.0", "id": rid, "result": {"task": task_view(run_id)}}
+        if method == "SendStreamingMessage":
+            parts = ((params.get("message") or {}).get("parts")) or []
+            goal = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if len(goal) < 3:
+                return err(-32602, "message needs a text part with the goal")
+            run_id = o().start(goal)
+            task = launch(run_id)
+
+            def frame(result: dict) -> str:
+                return f"data: {json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result})}\n\n"
+
+            async def gen():
+                yield frame({"task": {"id": run_id, "contextId": run_id, "status": {"state": "TASK_STATE_WORKING"}}})
+                last = 0
+                while True:
+                    for ev in o().store.events(run_id, last):
+                        last = ev["seq"]
+                        if ev["type"] in STREAMED:
+                            text = f"{ev['type']} {ev['step_id'] or ''}".strip()
+                            yield frame({"statusUpdate": {"taskId": run_id, "contextId": run_id, "status": {
+                                "state": "TASK_STATE_WORKING", "message": {
+                                    "messageId": uuid.uuid4().hex, "role": "ROLE_AGENT", "parts": [{"text": text}]}}}})
+                    if task.done():
+                        break
+                    await asyncio.sleep(0.2)
+                final = task_view(run_id)
+                for a in final.get("artifacts", []):
+                    yield frame({"artifactUpdate": {"taskId": run_id, "contextId": run_id, "artifact": a}})
+                yield frame({"statusUpdate": {"taskId": run_id, "contextId": run_id, "status": final["status"]}})
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
         if method == "GetTask":
             run_id = str(params.get("id", ""))
             if not o().store.run(run_id):
@@ -263,5 +340,23 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
                 "state": "TASK_STATE_CANCELED"}}}}
         return err(-32601, f"method not found: {method}")
 
+    if mcp_app is not None:
+        app.mount("/mcp", _require_key(mcp_app))
+
     app.state.tasks = tasks
+    return app
+
+
+def _require_key(inner):
+    """ASGI wrapper: the same bearer key as the REST routes, for the mounted MCP endpoint."""
+    async def app(scope, receive, send):
+        key = os.environ.get("ORCHESTRATOR_API_KEY", "")
+        if key and scope["type"] == "http":
+            raw = dict(scope.get("headers") or []).get(b"authorization", b"").decode(errors="replace")
+            if not hmac.compare_digest(raw.removeprefix("Bearer ").strip().encode(), key.encode()):
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": b'{"detail":"missing or wrong API key"}'})
+                return
+        await inner(scope, receive, send)
     return app

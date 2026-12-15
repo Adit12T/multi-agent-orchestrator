@@ -1,9 +1,10 @@
-"""Durable state in one SQLite file.
+"""Durable state in SQLite (default, one host) or PostgreSQL (``store.path: postgresql://...``, several hosts).
 
 * ``runs``      one row per goal
 * ``steps``     one row per plan task; a step result is written before the next stage reads it
 * ``events``    append-only, hash-chained per run: the progress stream, the audit log and the replay source
 * ``approvals`` human decisions for gated steps
+* ``inputs``    questions that workers ask (A2A input-required) and the user's answers
 * ``cache``     results of read-only steps, keyed by worker + brief
 
 A crash loses only steps that were running. ``resume`` re-runs those and skips every finished step.
@@ -39,7 +40,28 @@ CREATE TABLE IF NOT EXISTS approvals (
   run_id TEXT NOT NULL, step_id TEXT NOT NULL, decision TEXT NOT NULL, by TEXT, reason TEXT, ts REAL,
   PRIMARY KEY (run_id, step_id));
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS inputs (
+  run_id TEXT NOT NULL, step_id TEXT NOT NULL, question TEXT, answer TEXT, by TEXT, ts REAL,
+  PRIMARY KEY (run_id, step_id));
 """
+
+# The same tables for PostgreSQL. Times are DOUBLE PRECISION: the event hash covers ts to the microsecond.
+PG_SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, goal TEXT NOT NULL, status TEXT NOT NULL, "
+    "created DOUBLE PRECISION, updated DOUBLE PRECISION, route TEXT, plan TEXT, final TEXT, "
+    "usd DOUBLE PRECISION DEFAULT 0, tokens BIGINT DEFAULT 0, parent TEXT, error TEXT)",
+    "CREATE TABLE IF NOT EXISTS steps (run_id TEXT NOT NULL, step_id TEXT NOT NULL, status TEXT NOT NULL, "
+    "attempt INTEGER DEFAULT 0, worker TEXT, result TEXT, verdict TEXT, error TEXT, artifact TEXT, "
+    "updated DOUBLE PRECISION, PRIMARY KEY (run_id, step_id))",
+    "CREATE TABLE IF NOT EXISTS events (seq BIGSERIAL PRIMARY KEY, run_id TEXT NOT NULL, "
+    "ts DOUBLE PRECISION NOT NULL, type TEXT NOT NULL, step_id TEXT, data TEXT, prev_hash TEXT, hash TEXT)",
+    "CREATE INDEX IF NOT EXISTS events_run ON events (run_id, seq)",
+    "CREATE TABLE IF NOT EXISTS approvals (run_id TEXT NOT NULL, step_id TEXT NOT NULL, decision TEXT NOT NULL, "
+    "by TEXT, reason TEXT, ts DOUBLE PRECISION, PRIMARY KEY (run_id, step_id))",
+    "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS inputs (run_id TEXT NOT NULL, step_id TEXT NOT NULL, question TEXT, answer TEXT, "
+    "by TEXT, ts DOUBLE PRECISION, PRIMARY KEY (run_id, step_id))",
+]
 
 
 RUN_COLUMNS = {"goal", "status", "updated", "route", "plan", "final", "usd", "tokens", "parent", "error"}
@@ -52,23 +74,39 @@ def _dump(model) -> str | None:
 class Store:
     def __init__(self, path: str | Path, artifacts: str | Path):
         self.path = str(path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.pg = self.path.startswith(("postgresql://", "postgres://"))
         self.artifacts = Path(artifacts)
         self.artifacts.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.executescript(SCHEMA)
+        if self.pg:
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as exc:
+                raise RuntimeError("PostgreSQL store needs psycopg: pip install .[postgres]") from exc
+            self._db = psycopg.connect(self.path, autocommit=True, row_factory=dict_row)
+            for stmt in PG_SCHEMA:
+                self._db.execute(stmt)
+        else:
+            if self.path != ":memory:":
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.executescript(SCHEMA)
 
     def close(self) -> None:
         with self._lock:
             self._db.close()
 
-    def _x(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    def _x(self, sql: str, args: tuple = ()) -> list[Any]:
+        """Run one statement. Placeholders are written as ``?``; PostgreSQL gets ``%s``."""
         with self._lock:
+            if self.pg:
+                with self._db.cursor() as cur:
+                    cur.execute(sql.replace("?", "%s"), args)
+                    return cur.fetchall() if cur.description else []
             return self._db.execute(sql, args).fetchall()
 
     # runs -------------------------------------------------------------------------------------------
@@ -143,14 +181,30 @@ class Store:
         body = json.dumps(redact(data), default=str, sort_keys=True)
         ts = time.time()
         with self._lock:
-            prev = self._db.execute("SELECT hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1",
-                                    (run_id,)).fetchone()
-            prev_hash = prev["hash"] if prev else "0" * 64
-            digest = hashlib.sha256(f"{prev_hash}|{run_id}|{ts:.6f}|{type_}|{step_id}|{body}".encode()).hexdigest()
-            cur = self._db.execute("INSERT INTO events (run_id, ts, type, step_id, data, prev_hash, hash) "
-                                   "VALUES (?,?,?,?,?,?,?)", (run_id, ts, type_, step_id, body, prev_hash, digest))
-            seq = cur.lastrowid
+            if self.pg:      # one transaction; an advisory lock per run keeps the chain linear across hosts
+                with self._db.transaction(), self._db.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (run_id,))
+                    cur.execute("SELECT hash FROM events WHERE run_id=%s ORDER BY seq DESC LIMIT 1", (run_id,))
+                    prev = cur.fetchone()
+                    prev_hash = prev["hash"] if prev else "0" * 64
+                    digest = self._digest(prev_hash, run_id, ts, type_, step_id, body)
+                    cur.execute("INSERT INTO events (run_id, ts, type, step_id, data, prev_hash, hash) "
+                                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING seq",
+                                (run_id, ts, type_, step_id, body, prev_hash, digest))
+                    seq = cur.fetchone()["seq"]
+            else:
+                prev = self._db.execute("SELECT hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+                                        (run_id,)).fetchone()
+                prev_hash = prev["hash"] if prev else "0" * 64
+                digest = self._digest(prev_hash, run_id, ts, type_, step_id, body)
+                cur = self._db.execute("INSERT INTO events (run_id, ts, type, step_id, data, prev_hash, hash) "
+                                       "VALUES (?,?,?,?,?,?,?)", (run_id, ts, type_, step_id, body, prev_hash, digest))
+                seq = cur.lastrowid
         return {"seq": seq, "run_id": run_id, "ts": ts, "type": type_, "step_id": step_id, "data": json.loads(body)}
+
+    @staticmethod
+    def _digest(prev_hash: str, run_id: str, ts: float, type_: str, step_id: str | None, body: str) -> str:
+        return hashlib.sha256(f"{prev_hash}|{run_id}|{ts:.6f}|{type_}|{step_id}|{body}".encode()).hexdigest()
 
     def events(self, run_id: str, after: int = 0) -> list[dict[str, Any]]:
         rows = self._x("SELECT seq, ts, type, step_id, data FROM events WHERE run_id=? AND seq>? ORDER BY seq",
@@ -162,8 +216,7 @@ class Store:
         """True when no event of the run was changed, removed or inserted after it was written."""
         prev = "0" * 64
         for r in self._x("SELECT * FROM events WHERE run_id=? ORDER BY seq", (run_id,)):
-            digest = hashlib.sha256(
-                f"{prev}|{run_id}|{r['ts']:.6f}|{r['type']}|{r['step_id']}|{r['data']}".encode()).hexdigest()
+            digest = self._digest(prev, run_id, r["ts"], r["type"], r["step_id"], r["data"])
             if r["prev_hash"] != prev or r["hash"] != digest:
                 return False
             prev = r["hash"]
@@ -179,6 +232,20 @@ class Store:
     def decision(self, run_id: str, step_id: str) -> str | None:
         rows = self._x("SELECT decision FROM approvals WHERE run_id=? AND step_id=?", (run_id, step_id))
         return rows[0]["decision"] if rows else None
+
+    # inputs (a worker asked a question) -------------------------------------------------------------
+    def ask(self, run_id: str, step_id: str, question: str) -> None:
+        self._x("INSERT INTO inputs (run_id, step_id, question, ts) VALUES (?,?,?,?) ON CONFLICT(run_id, step_id) "
+                "DO UPDATE SET question=excluded.question, answer=NULL, by=NULL, ts=excluded.ts",
+                (run_id, step_id, question, time.time()))
+
+    def answer(self, run_id: str, step_id: str, answer: str, by: str = "user") -> None:
+        self._x("UPDATE inputs SET answer=?, by=?, ts=? WHERE run_id=? AND step_id=?",
+                (answer, by, time.time(), run_id, step_id))
+
+    def get_input(self, run_id: str, step_id: str) -> dict[str, Any] | None:
+        rows = self._x("SELECT question, answer, by FROM inputs WHERE run_id=? AND step_id=?", (run_id, step_id))
+        return dict(rows[0]) if rows else None
 
     # cache ------------------------------------------------------------------------------------------
     def cache_get(self, key: str, ttl_s: float) -> WorkerResult | None:
