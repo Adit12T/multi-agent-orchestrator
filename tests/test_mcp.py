@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Aditya Tripathi
 """MCP both ways: the orchestrator as an MCP server (in memory and over HTTP), and MCP tools as workers."""
+import json
 import os
 import socket
 import subprocess
@@ -90,7 +91,8 @@ async def test_orchestrator_as_mcp_server_in_memory(tmp_path):
         r = await c.call_tool("run_goal", {"goal": "do the thing", "wait_seconds": 10})
         assert not r.is_error
         text = r.content[0].text
-        assert '"status": "succeeded"' in text and "w1 result for a" in text
+        result = json.loads(text)      # parse, not match: mcp 2.4 serializes without spaces
+        assert result["status"] == "succeeded" and "w1 result for a" in result["answer"]
         run_id = orch.store.runs()[0]["id"]
         assert orch.store.run(run_id)["status"] == RunStatus.SUCCEEDED.value
 
@@ -129,7 +131,7 @@ async def test_mcp_over_http_with_api_key(server):
                                   timeout=httpx2.Timeout(30, read=60)) as http:
         async with Client(streamable_http_client(f"{server}/mcp/", http_client=http)) as c:
             r = await c.call_tool("run_goal", {"goal": "Write a two-line status note.", "wait_seconds": 20})
-            assert '"status": "succeeded"' in r.content[0].text
+            assert json.loads(r.content[0].text)["status"] == "succeeded"
     async with httpx2.AsyncClient() as http:
         resp = await http.post(f"{server}/mcp/", json={})
         assert resp.status_code == 401

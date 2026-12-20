@@ -72,6 +72,44 @@ class ForkIn(BaseModel):
     from_step: str | None = None
 
 
+class ChunkedBodyLimit:
+    """A body sent without Content-Length (Transfer-Encoding: chunked) is read here, up to MAX_BODY, and then
+    passed on with a Content-Length header. Without this, such a body skipped the size limit (and was read
+    whole into memory) and the content-type check below."""
+
+    def __init__(self, app, limit: int = MAX_BODY):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or any(k == b"content-length" for k, _ in scope["headers"]) \
+                or scope["method"] in ("GET", "HEAD", "OPTIONS", "DELETE"):
+            return await self.app(scope, receive, send)
+        chunks, total = [], 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            total += len(message.get("body", b""))
+            if total > self.limit:
+                response = JSONResponse({"detail": "request body too large"}, status_code=413)
+                return await response(scope, receive, send)
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body"):
+                break
+        body, replayed = b"".join(chunks), False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        headers = [(k, v) for k, v in scope["headers"] if k != b"transfer-encoding"]
+        headers.append((b"content-length", str(len(body)).encode()))
+        await self.app({**scope, "headers": headers}, replay, send)
+
+
 def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
     tasks: dict[str, asyncio.Task] = {}
     holder: dict[str, Orchestrator] = {}
@@ -104,7 +142,6 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
     # Host allowlist: stops DNS-rebinding pages from talking to a local orchestrator.
     hosts = ["127.0.0.1", "localhost", "[::1]", "testserver"] + [
         h.strip() for h in os.environ.get("ORCHESTRATOR_ALLOWED_HOSTS", "").split(",") if h.strip()]
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
 
     @app.middleware("http")
     async def limits_and_headers(request: Request, call_next):
@@ -126,6 +163,10 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
                                         "style-src 'unsafe-inline' 'self'; img-src 'self' data:; "
                                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         return response
+
+    # Starlette runs the middleware added last first: host check, then chunked bodies, then the checks above.
+    app.add_middleware(ChunkedBodyLimit, limit=MAX_BODY)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
 
     def o() -> Orchestrator:
         return holder["o"]

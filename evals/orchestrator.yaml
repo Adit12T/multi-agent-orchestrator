@@ -4,7 +4,8 @@ description: >
   No model and no network: the demo config uses a scripted model and canned workers. Checks the routing
   decision, the parallel plan, the Agents Rule of Two gate (the fix step must wait for approval before it
   runs), the audit chain, and the single-worker path for a simple goal. Copy or point ai-eval at this file:
-  ORCHESTRATOR_DIR=../multi-agent-orchestrator python -m aieval run evals/orchestrator.yaml
+  python -m aieval run ../multi-agent-orchestrator/evals/orchestrator.yaml (from the ai-eval folder).
+  ORCHESTRATOR_DIR, if set, is relative to this file's folder.
 
 target:
   type: command
