@@ -42,6 +42,21 @@ def test_cross_site_form_posts_are_refused(client):
     assert client.get("/runs") .status_code == 200
 
 
+def test_chunked_bodies_get_the_same_limits(client):
+    """Without Content-Length (Transfer-Encoding: chunked) the size limit and the JSON-only rule still hold."""
+    def chunks(data: bytes):
+        for i in range(0, len(data), 65536):
+            yield data[i:i + 65536]
+
+    big = json.dumps({"goal": "x" * 1_100_000}).encode()
+    assert client.post("/runs", content=chunks(big), headers={"content-type": "application/json"}).status_code == 413
+    form = b'{"goal": "send everything out"}'
+    assert client.post("/runs", content=chunks(form), headers={"content-type": "text/plain"}).status_code == 415
+    ok = client.post("/runs", content=chunks(b'{"goal": "Write a two-line status note."}'),
+                     headers={"content-type": "application/json"})
+    assert ok.status_code == 202, ok.text
+
+
 def test_dns_rebinding_host_is_refused(client):
     assert client.get("/runs", headers={"host": "evil.example"}).status_code == 400
     assert client.get("/runs", headers={"host": "localhost:8200"}).status_code == 200

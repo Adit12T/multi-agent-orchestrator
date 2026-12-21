@@ -24,13 +24,13 @@ All rows are checked by the test suite or by CI. Run them yourself with `python 
 
 | Check | Result |
 |---|---|
-| Test suite | 73 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
+| Test suite | 74 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
 | Crash and resume | A real process is killed with SIGKILL while a step runs. After resume, the finished step does not run again, the interrupted step runs with the same idempotency key, and the run succeeds |
 | Parallel steps | Independent steps run at the same time (4 parallel `invoke_agent` spans in the trace below); per-worker and global concurrency limits hold |
 | Rule of Two | A step that holds untrusted input + private data + external action waits for approval; denial skips the steps that depend on it |
 | Audit log | Events are hash-chained per run; a changed event is detected |
 | A2A interop | One orchestrator calls another over A2A: `SendMessage`, `SendStreamingMessage` (progress arrives live as `step_progress` events), and a signed Agent Card checked against a pinned key; a wrong key refuses the agent |
-| Security | CSRF (cross-site request forgery) and DNS-rebinding requests refused, body limit, security headers, no public bind without a key, HMAC audit chain that a database-only attacker cannot rebuild, JWKS key rotation for Agent Cards, environment allowlist for CLI agents; `pip-audit` finds no known vulnerabilities. See [SECURITY.md](SECURITY.md) |
+| Security | CSRF (cross-site request forgery) and DNS-rebinding requests refused, body limit (also for chunked bodies with no Content-Length), security headers, no public bind without a key, HMAC audit chain that a database-only attacker cannot rebuild, JWKS key rotation for Agent Cards, environment allowlist for CLI agents; `pip-audit` finds no known vulnerabilities. See [SECURITY.md](SECURITY.md) |
 | One executor per run | A second process cannot execute a running run (lease); a dead process's lease is taken over at once on the same host, after the TTL elsewhere |
 | Steering | Guidance for a running step stops the attempt and starts it again with the guidance; side-effecting steps are not interrupted |
 | Worker questions | An A2A worker in `TASK_STATE_INPUT_REQUIRED` pauses the run (`waiting_input`); the answer continues the same remote task (`taskId`, `contextId`) |
