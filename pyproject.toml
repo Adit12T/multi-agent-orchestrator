@@ -27,7 +27,7 @@ otel = [
 mcp = ["mcp>=2.3,<3"]
 postgres = ["psycopg[binary]>=3.2"]
 cards = ["cryptography>=51.0.1"]
-dev = ["pytest>=8", "pytest-asyncio>=1.5.0", "respx>=0.21", "ruff>=0.17.7"]
+dev = ["pytest>=9.2.0", "pytest-asyncio>=1.5.0", "respx>=0.21", "ruff>=0.17.7"]
 
 [project.scripts]
 mao = "orchestrator.cli:main"
