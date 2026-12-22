@@ -22,7 +22,7 @@ dependencies = [
 otel = [
   "opentelemetry-api>=1.46.1",
   "opentelemetry-sdk>=1.46.1",
-  "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+  "opentelemetry-exporter-otlp-proto-http>=1.46.2",
 ]
 mcp = ["mcp>=2.3,<3"]
 postgres = ["psycopg[binary]>=3.2"]
