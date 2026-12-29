@@ -24,7 +24,7 @@ All rows are checked by the test suite or by CI. Run them yourself with `python 
 
 | Check | Result |
 |---|---|
-| Test suite | 74 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
+| Test suite | 81 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
 | Crash and resume | A real process is killed with SIGKILL while a step runs. After resume, the finished step does not run again, the interrupted step runs with the same idempotency key, and the run succeeds |
 | Parallel steps | Independent steps run at the same time (4 parallel `invoke_agent` spans in the trace below); per-worker and global concurrency limits hold |
 | Rule of Two | A step that holds untrusted input + private data + external action waits for approval; denial skips the steps that depend on it |
@@ -55,7 +55,7 @@ The demo workers are canned and the demo model is scripted, so the demo shows th
 | Verify every step | Rule checks, then an LLM judge against the task's success criteria. On rejection: one retry with the reviewer's feedback and the stronger model alias | Weak verification is a main failure class in the MAST study (NeurIPS 2025) |
 | Durable runs | SQLite event log + step records; `execute` is safe to call again at any time | Crash, restart, or a human who answers tomorrow |
 | Idempotency keys | `sha256(run_id:step_id)`, the same over retries and resumes; sent to A2A workers | A resumed step must not repeat a side effect |
-| Human approval | `awaiting_approval` steps; approve or deny in the dashboard, API or CLI; the run continues by itself | Irreversible actions need a person |
+| Human approval | `awaiting_approval` steps; approve or deny in the dashboard, API or CLI; the run continues by itself. With `policy.approvers`, each person decides with their own key, and nobody decides a step of their own run | Irreversible actions need a person |
 | Rule of Two | Taint from untrusted workers flows down the DAG; a step with all three capabilities stops for approval | Meta's Agents Rule of Two, Simon Willison's lethal trifecta |
 | Budgets | USD (from the gateway's `x-gateway-cost-usd`), tokens, wall time and steps per run. At the soft limit: no new work, synthesize what is done | Multi-agent runs use many more tokens than chat |
 | Resilience | Retries with jitter on 408/409/425/429/5xx and timeouts; circuit breaker per worker; repetition guard | Step repetition is the most frequent failure in MAST |
@@ -198,6 +198,22 @@ goals the router marks `hard`. The gateway does the provider fallback for each a
 
 Set `ORCHESTRATOR_API_KEY` to require `Authorization: Bearer <key>` (not on `/healthz` or the Agent Card).
 
+### Verified approvers
+
+1. Each approver makes a key, for example with `openssl rand -hex 32`, and runs `mao hash-key` to get its hash.
+2. Put the names and hashes in the config:
+
+   ```yaml
+   policy:
+     approvers:
+       - {name: maria, key_sha256: <hash>}
+       - {name: omar, key_sha256: <hash>}
+   ```
+
+3. An approver uses their own key as the bearer key: in the dashboard, in the API, or in `ORCHESTRATOR_APPROVER_KEY` for `mao approve`.
+
+The shared key then gets `403` on a decision. The name in the audit log comes from the key, whatever the request says.
+
 ## CLI
 
 ```text
@@ -299,7 +315,7 @@ Run it with your own models: `python -m bench.run --base-url http://127.0.0.1:11
   already running. Only the process that runs the step can interrupt it (API and dashboard; the CLI saves
   the guidance for the next attempt).
 - Signed cards: the canonical form equals RFC 8785 for cards without floating-point numbers.
-- Approvals carry the name the caller sends; one API key means one identity. See [SECURITY.md](SECURITY.md).
+- Without `policy.approvers`, an approval carries the name the caller sends. See [SECURITY.md](SECURITY.md).
 - Benchmark numbers come from a 1.5B model on a CPU. Run `python -m bench.run` with your own models.
 
 ## Research behind the design

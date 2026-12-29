@@ -30,6 +30,10 @@ from .store import Store
 from .workers import Brief, Worker, build_worker
 
 log = logging.getLogger(__name__)
+class NotAllowed(Exception):
+    """The caller may not decide this step."""
+
+
 class RunBusy(RuntimeError):
     """Another process holds the run's lease."""
 
@@ -69,12 +73,13 @@ class Orchestrator:
                 log.exception("event listener failed")
 
     # public API -------------------------------------------------------------------------------------
-    def start(self, goal: str) -> str:
+    def start(self, goal: str, by: str | None = None) -> str:
+        """``by`` is a verified name (an approver's key), so that nobody approves steps of their own run."""
         goal = goal.strip()
         if not goal:
             raise ValueError("goal is empty")
         run_id = self.store.create_run(goal)
-        self.emit(run_id, "run_created", goal=goal)
+        self.emit(run_id, "run_created", goal=goal, **({"by": by} if by else {}))
         return run_id
 
     async def run(self, goal: str) -> str:
@@ -82,12 +87,29 @@ class Orchestrator:
         await self.execute(run_id)
         return run_id
 
-    def approve(self, run_id: str, step_id: str, approve: bool, by: str = "user", reason: str = "") -> None:
+    def approve(self, run_id: str, step_id: str, approve: bool, by: str = "user", reason: str = "",
+                verified: bool = False) -> None:
+        """Decide a gated step. ``verified`` means that ``by`` was proved with a key and not only claimed."""
+        if self.settings.policy.approvers:
+            if not verified:
+                raise NotAllowed("only an approver with their own key can decide a gated step")
+            if by in self.requesters(run_id):
+                raise NotAllowed("the person who started the run cannot decide its gated steps")
         steps = self.store.steps(run_id)
         if step_id not in steps or steps[step_id].status != StepStatus.AWAITING_APPROVAL:
             raise ValueError(f"step {step_id} of run {run_id} is not waiting for approval")
         self.store.decide(run_id, step_id, approve, by, reason)
-        self.emit(run_id, "approval_decided", step_id, approved=approve, by=by, reason=reason)
+        self.emit(run_id, "approval_decided", step_id, approved=approve, by=by, reason=reason, verified=verified)
+
+    def requesters(self, run_id: str) -> set[str]:
+        """Verified names that started this run or a run it was forked from."""
+        names: set[str] = set()
+        current: str | None = run_id
+        while current:
+            names |= {e["data"]["by"] for e in self.store.events(current)
+                      if e["type"] in ("run_created", "run_forked") and e["data"].get("by")}
+            current = (self.store.run(current) or {}).get("parent")
+        return names
 
     def answer(self, run_id: str, step_id: str, text: str, by: str = "user") -> None:
         """Answer the question a worker asked. The step runs again with the answer (same A2A task if any)."""
@@ -124,7 +146,7 @@ class Orchestrator:
             task.cancel()
         return interrupt
 
-    def fork(self, run_id: str, from_step: str | None = None) -> str:
+    def fork(self, run_id: str, from_step: str | None = None, by: str | None = None) -> str:
         """New run with the same goal and plan. Steps before ``from_step`` keep their results (time travel)."""
         src = self.store.run(run_id)
         plan = self.store.get_plan(run_id)
@@ -140,7 +162,8 @@ class Orchestrator:
             if sid not in redo and rec.status == StepStatus.SUCCEEDED:
                 self.store.put_step(rec.model_copy(update={"run_id": new_id}))
                 kept.append(sid)
-        self.emit(new_id, "run_forked", parent=run_id, from_step=from_step, kept=kept, redo=sorted(redo))
+        self.emit(new_id, "run_forked", parent=run_id, from_step=from_step, kept=kept, redo=sorted(redo),
+                  **({"by": by} if by else {}))
         return new_id
 
     async def aclose(self) -> None:

@@ -9,6 +9,9 @@ A2A     GET /.well-known/agent-card.json, POST /a2a (JSON-RPC: SendMessage, GetT
 MCP     /mcp  (Streamable HTTP): tools run_goal and get_run, with the optional ``mcp`` package
 UI      GET /  (runs, plan DAG status, live events, approve / deny buttons, cost)
 
+With ``policy.approvers`` in the config, only an approver's own key can decide a gated step, and the name in
+the audit log comes from that key.
+
 Set ORCHESTRATOR_API_KEY to require ``Authorization: Bearer <key>`` on every route except /healthz,
 the agent card and the dashboard page itself.
 """
@@ -31,7 +34,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__, telemetry
 from .config import Settings
-from .engine import Orchestrator
+from .engine import NotAllowed, Orchestrator
 from .models import RunStatus
 
 FINAL = {s.value for s in (RunStatus.SUCCEEDED, RunStatus.PARTIAL, RunStatus.FAILED, RunStatus.BUDGET_EXCEEDED,
@@ -172,10 +175,12 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         return holder["o"]
 
     def auth(request: Request) -> None:
-        key = os.environ.get("ORCHESTRATOR_API_KEY", "")
-        if not key:
-            return
+        """An approver's own key opens the same routes as the shared key and also says who the caller is."""
         got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        request.state.approver = settings.policy.approver_for_key(got) if got else None
+        key = os.environ.get("ORCHESTRATOR_API_KEY", "")
+        if not key or request.state.approver:
+            return
         if not hmac.compare_digest(got.encode(), key.encode()):
             raise HTTPException(401, "missing or wrong API key")
 
@@ -213,10 +218,10 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         return resources.files("orchestrator").joinpath("dashboard.html").read_text(encoding="utf-8")
 
     @app.post("/runs", status_code=202, dependencies=[Depends(auth)])
-    async def create_run(body: GoalIn):
+    async def create_run(body: GoalIn, request: Request):
         if sum(not t.done() for t in tasks.values()) >= settings.limits.max_active_runs:
             raise HTTPException(429, f"too many active runs (limit {settings.limits.max_active_runs})")
-        run_id = o().start(body.goal)
+        run_id = o().start(body.goal, by=request.state.approver)
         launch(run_id)
         return {"run_id": run_id, "status": "running"}
 
@@ -258,30 +263,33 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
                                  headers={"cache-control": "no-cache", "x-accel-buffering": "no"})
 
     @app.post("/runs/{run_id}/steps/{step_id}/decision", dependencies=[Depends(auth)])
-    async def decide(run_id: str, step_id: str, body: DecisionIn):
+    async def decide(run_id: str, step_id: str, body: DecisionIn, request: Request):
         run_or_404(run_id)
         try:
-            o().approve(run_id, step_id, body.approve, by=body.by, reason=body.reason)
+            o().approve(run_id, step_id, body.approve, by=request.state.approver or body.by, reason=body.reason,
+                        verified=request.state.approver is not None)
+        except NotAllowed as exc:
+            raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         launch(run_id)    # continue the run at once
         return {"run_id": run_id, "step_id": step_id, "approved": body.approve}
 
     @app.post("/runs/{run_id}/steps/{step_id}/input", dependencies=[Depends(auth)])
-    async def give_input(run_id: str, step_id: str, body: AnswerIn):
+    async def give_input(run_id: str, step_id: str, body: AnswerIn, request: Request):
         run_or_404(run_id)
         try:
-            o().answer(run_id, step_id, body.answer, by=body.by)
+            o().answer(run_id, step_id, body.answer, by=request.state.approver or body.by)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         launch(run_id)
         return {"run_id": run_id, "step_id": step_id, "answered": True}
 
     @app.post("/runs/{run_id}/steps/{step_id}/steer", dependencies=[Depends(auth)])
-    async def steer(run_id: str, step_id: str, body: SteerIn):
+    async def steer(run_id: str, step_id: str, body: SteerIn, request: Request):
         run_or_404(run_id)
         try:
-            interrupted = o().steer(run_id, step_id, body.note, by=body.by)
+            interrupted = o().steer(run_id, step_id, body.note, by=request.state.approver or body.by)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"run_id": run_id, "step_id": step_id, "interrupted": interrupted}
@@ -293,10 +301,10 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
         return {"run_id": run_id, "status": "running"}
 
     @app.post("/runs/{run_id}/fork", status_code=202, dependencies=[Depends(auth)])
-    async def fork(run_id: str, body: ForkIn):
+    async def fork(run_id: str, body: ForkIn, request: Request):
         run_or_404(run_id)
         try:
-            new_id = o().fork(run_id, body.from_step)
+            new_id = o().fork(run_id, body.from_step, by=request.state.approver)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         launch(new_id)
@@ -400,7 +408,7 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
             goal = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
             if len(goal) < 3:
                 return err(-32602, "message needs a text part with the goal")
-            run_id = o().start(goal)
+            run_id = o().start(goal, by=request.state.approver)
             launch(run_id)
             try:
                 await asyncio.wait_for(asyncio.shield(tasks[run_id]), timeout=float(
@@ -413,7 +421,7 @@ def create_app(settings: Settings, orch: Orchestrator | None = None) -> FastAPI:
             goal = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
             if len(goal) < 3:
                 return err(-32602, "message needs a text part with the goal")
-            run_id = o().start(goal)
+            run_id = o().start(goal, by=request.state.approver)
             task = launch(run_id)
 
             def frame(result: dict) -> str:
