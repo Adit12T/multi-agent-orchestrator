@@ -24,7 +24,7 @@ otel = [
   "opentelemetry-sdk>=1.46.1",
   "opentelemetry-exporter-otlp-proto-http>=1.46.2",
 ]
-mcp = ["mcp>=2.3,<3"]
+mcp = ["mcp>=2.4.1,<3"]
 postgres = ["psycopg[binary]>=3.2"]
 cards = ["cryptography>=51.0.1"]
 dev = ["pytest>=9.2.0", "pytest-asyncio>=1.5.0", "respx>=0.23.1", "ruff>=0.17.8"]
