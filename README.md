@@ -24,7 +24,7 @@ All rows are checked by the test suite or by CI. Run them yourself with `python 
 
 | Check | Result |
 |---|---|
-| Test suite | 81 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
+| Test suite | 82 tests pass (Python 3.11, 3.12, 3.13 in CI). CI fails if any test is skipped, so the PostgreSQL, Docker-sandbox and MCP tests always run |
 | Crash and resume | A real process is killed with SIGKILL while a step runs. After resume, the finished step does not run again, the interrupted step runs with the same idempotency key, and the run succeeds |
 | Parallel steps | Independent steps run at the same time (4 parallel `invoke_agent` spans in the trace below); per-worker and global concurrency limits hold |
 | Rule of Two | A step that holds untrusted input + private data + external action waits for approval; denial skips the steps that depend on it |
@@ -200,8 +200,8 @@ Set `ORCHESTRATOR_API_KEY` to require `Authorization: Bearer <key>` (not on `/he
 
 ### Verified approvers
 
-1. Each approver makes a key, for example with `openssl rand -hex 32`, and runs `mao hash-key` to get its hash.
-2. Put the names and hashes in the config:
+1. For each approver, run `mao approver-key maria`. It prints a random key, once, and a line for the config.
+2. Give the key to the approver only. Put the lines in the config:
 
    ```yaml
    policy:

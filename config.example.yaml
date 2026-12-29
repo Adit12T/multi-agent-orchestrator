@@ -31,7 +31,7 @@ policy:
   verify_with_llm: true
   # Only these people can decide gated steps, each with their own key. Without this list, any caller can.
   # approvers:
-  #   - {name: maria, key_sha256: REPLACE_WITH_OUTPUT_OF_mao_hash-key}
+  #   - {name: maria, key_sha256: REPLACE_WITH_OUTPUT_OF_mao_approver-key}
 
 store:
   path: ${DATABASE_URL:-data/orchestrator.db}   # or postgresql://user@host/db  (pip install .[postgres])

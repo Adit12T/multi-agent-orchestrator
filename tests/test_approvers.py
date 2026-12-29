@@ -2,6 +2,7 @@
 # Copyright 2026 Aditya Tripathi
 """Who may decide a gated step: verified approvers, and nobody for their own run."""
 import hashlib
+import re
 from importlib import resources
 
 import pytest
@@ -103,6 +104,15 @@ def test_cli_needs_the_key_too(raw, tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as done:
         cli_main(args)
     assert done.value.code == 0
+
+
+def test_approver_key_makes_a_key_that_works(raw, capsys):
+    cli_main(["approver-key", "ana"])
+    out = capsys.readouterr().out
+    key = re.search(r"\b[0-9a-f]{64}\b", out)[0]
+    raw["policy"]["approvers"] = yaml.safe_load(out.splitlines()[-1])
+    policy = Settings.model_validate(raw).policy
+    assert policy.approver_for_key(key) == "ana" and policy.approver_for_key(key[:-1]) is None
 
 
 def test_ambiguous_approvers_are_refused(raw):

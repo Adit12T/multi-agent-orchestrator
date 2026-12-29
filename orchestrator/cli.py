@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Aditya Tripathi
-"""Command line: mao run | resume | approve | show | events | fork | runs | serve | check | hash-key | demo"""
+"""Command line: mao run | resume | approve | show | events | fork | runs | serve | check | approver-key | demo"""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import sys
 from importlib import resources
@@ -120,12 +121,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--insecure-no-auth", action="store_true", help="allow a non-loopback host without an API key")
     sub.add_parser("check", help="validate the config and reach every worker")
     sub.add_parser("mcp", help="serve run_goal / get_run as an MCP server over stdio (Claude Desktop, IDEs)")
-    sub.add_parser("hash-key", help="print the SHA-256 of an approver key for the config (input hidden)")
+    p = sub.add_parser("approver-key", help="make a random key for an approver and print the line for the config")
+    p.add_argument("name")
     sub.add_parser("demo", help="offline demo: incident triage with a Rule-of-Two approval")
     a = ap.parse_args(argv)
 
-    if a.cmd == "hash-key":
-        print(hashlib.sha256(getpass.getpass("Approver key (input hidden): ").encode()).hexdigest())
+    if a.cmd == "approver-key":
+        # Made here and not typed in: a plain SHA-256 is only safe for a key that nobody can guess.
+        key = secrets.token_hex(32)
+        print(f"key for {a.name} (shown once, give it only to them): {key}")
+        print("config line under policy.approvers:")
+        print("  - " + json.dumps({"name": a.name, "key_sha256": hashlib.sha256(key.encode()).hexdigest()}))
         return
     if a.cmd == "demo":
         cfg_text = resources.files("orchestrator").joinpath("demo.yaml").read_text(encoding="utf-8")

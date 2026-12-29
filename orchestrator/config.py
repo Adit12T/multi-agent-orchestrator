@@ -120,7 +120,7 @@ class BudgetConfig(BaseModel):
 
 
 class Approver(BaseModel):
-    """A person who may decide gated steps. The key itself is never stored: ``mao hash-key`` prints its hash."""
+    """A person who may decide gated steps. The key itself is never stored: ``mao approver-key`` makes a random key and prints its hash."""
     name: str = Field(min_length=1, max_length=100)
     key_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
