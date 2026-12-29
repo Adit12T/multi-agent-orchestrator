@@ -36,7 +36,7 @@
 <body>
 <header>
   <h1>multi-agent-orchestrator</h1>
-  <input id="key" type="password" placeholder="API key (if set)" autocomplete="off">
+  <input id="key" type="password" placeholder="API key or your approver key" autocomplete="off">
 </header>
 <main>
   <section class="grid">
@@ -100,7 +100,10 @@ async function openRun(id) {
 
 async function decide(step, approve) {
   const reason = approve ? "" : (prompt("Reason for denying?") || "");
-  await api(`/runs/${current}/steps/${step}/decision`, {method: "POST", body: JSON.stringify({approve, reason, by: "dashboard"})});
+  try {
+    await api(`/runs/${current}/steps/${step}/decision`, {method: "POST", body: JSON.stringify({approve, reason, by: "dashboard"})});
+    $("msg").textContent = "";
+  } catch (e) { $("msg").textContent = e.message; }
   refresh();
 }
 

@@ -6,6 +6,8 @@ Secrets (API keys) are never in the file. The file names the environment variabl
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 from pathlib import Path
@@ -117,9 +119,34 @@ class BudgetConfig(BaseModel):
     soft_ratio: float = Field(0.8, gt=0, le=1)   # past this share: stop new work, synthesize
 
 
+class Approver(BaseModel):
+    """A person who may decide gated steps.
+
+    The key itself is never stored: ``mao approver-key`` makes a random key and prints its hash.
+    """
+    name: str = Field(min_length=1, max_length=100)
+    key_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
 class PolicyConfig(BaseModel):
     rule_of_two: bool = True
     approve_external_actions: bool = True   # any step on a worker with external_action needs approval
+    approvers: list[Approver] = Field(default_factory=list)   # empty: any caller of the API can decide
+
+    @model_validator(mode="after")
+    def _distinct_approvers(self) -> PolicyConfig:
+        for field in ("name", "key_sha256"):
+            values = [getattr(a, field) for a in self.approvers]
+            if len(set(values)) != len(values):
+                raise ValueError(f"two approvers have the same {field}; a decision must point to one person")
+        return self
+
+    def approver_for_key(self, key: str) -> str | None:
+        digest, found = hashlib.sha256(key.encode()).hexdigest(), None
+        for a in self.approvers:                      # no early exit: the time must not depend on the position
+            if hmac.compare_digest(a.key_sha256, digest):
+                found = a.name
+        return found
     verify_with_llm: bool = True
 
 

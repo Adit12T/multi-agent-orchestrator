@@ -21,6 +21,7 @@ start agents that change things. The main threats, and the control for each:
 | Generated code reads secrets or calls out | Sandbox: Docker with no network, read-only root, user 65534, all capabilities dropped, no host mounts, limits; gVisor or Podman possible | `tests/test_sandbox.py` |
 | A CLI agent reads our keys | Command workers get an environment allowlist, no shell, the brief can never start with `-` | `tests/test_integrations.py` |
 | A web page drives a local orchestrator (CSRF, DNS rebinding) | Host allowlist, `application/json` required on POST, no CORS; MCP endpoint has DNS-rebinding protection | `tests/test_security.py` |
+| Someone approves in another person's name, or approves their own run | `policy.approvers`: a decision needs a personal key (only its SHA-256 is stored), the audit name comes from the key, and the person who started the run or its parent is refused | `tests/test_approvers.py` |
 | Unauthenticated network access | Optional bearer key (constant-time compare) on API, A2A and MCP; `mao serve` refuses a non-loopback address without a key | `tests/test_api.py`, `tests/test_security.py` |
 | Resource exhaustion | Body limit 1 MB, goal limit 8,000 characters, at most 8 active runs (429), per-run budgets (USD, tokens, time, steps), plan size limit, concurrency limits, circuit breakers | `tests/test_engine.py`, `tests/test_security.py` |
 | Secrets in logs, prompts, traces or the repository | Keys only from environment variables; credential patterns redacted from events, prompts and spans; prompt content is not put on spans; `.env` and `config.yaml` are git-ignored; GitHub secret scanning with push protection | `tests/test_durability.py` |
@@ -30,18 +31,21 @@ start agents that change things. The main threats, and the control for each:
 ## Operator checklist
 
 1. Set `ORCHESTRATOR_API_KEY` for anything that is not only on your own machine.
-2. Set `ORCHESTRATOR_AUDIT_KEY` (32+ random bytes) and keep it outside the database host.
-3. Declare honest capabilities for every worker (`untrusted_input`, `private_data`, `external_action`).
-4. Put MCP servers behind mcp-guard and give each worker its own token (`headers_env`).
-5. Pin keys for remote agents (`card_public_key_file` or `card_jwks_url`).
-6. Run the sandbox with rootless Docker, Podman or gVisor (`runtime_args: ["--runtime=runsc"]`). Access to the
+2. List the people who may approve in `policy.approvers`.
+3. Set `ORCHESTRATOR_AUDIT_KEY` (32+ random bytes) and keep it outside the database host.
+4. Declare honest capabilities for every worker (`untrusted_input`, `private_data`, `external_action`).
+5. Put MCP servers behind mcp-guard and give each worker its own token (`headers_env`).
+6. Pin keys for remote agents (`card_public_key_file` or `card_jwks_url`).
+7. Run the sandbox with rootless Docker, Podman or gVisor (`runtime_args: ["--runtime=runsc"]`). Access to the
    Docker socket equals root on the host.
-7. Keep `data/` private (the store creates it with mode 0700 and the SQLite file with 0600).
+8. Keep `data/` private (the store creates it with mode 0700 and the SQLite file with 0600).
 
 ## Known limits
 
-- The `by` field of an approval is what the caller sends; with one shared API key all callers are equal.
-  Put the API behind your identity provider if you need per-person approvals.
+- Without `policy.approvers`, the `by` field of an approval is what the caller sends (`verified: false` in the event).
+- A run that was started with the shared key has no known requester. An approver who starts a run with the shared key can
+  still approve it with their own key. Give people their own keys and keep the shared key for services.
+- Whoever can write to the database can change the state directly. `ORCHESTRATOR_AUDIT_KEY` makes that visible.
 - No rate limit per client beyond the active-run limit; put a reverse proxy in front for public exposure.
 - Rule of Two and plan-then-execute stop control-flow hijacking, not every form of argument tampering.
   Keep approvals on irreversible actions.

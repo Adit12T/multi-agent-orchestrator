@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Aditya Tripathi
-"""Command line: mao run | resume | approve | show | events | fork | runs | serve | check | demo"""
+"""Command line: mao run | resume | approve | show | events | fork | runs | serve | check | approver-key | demo"""
 from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import sys
 from importlib import resources
@@ -16,7 +19,7 @@ import httpx
 
 from . import __version__, telemetry
 from .config import Settings, load_settings
-from .engine import Orchestrator
+from .engine import NotAllowed, Orchestrator
 from .models import RunStatus
 
 DEFAULT_CONFIG = os.environ.get("ORCHESTRATOR_CONFIG", "config.yaml")
@@ -118,9 +121,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--insecure-no-auth", action="store_true", help="allow a non-loopback host without an API key")
     sub.add_parser("check", help="validate the config and reach every worker")
     sub.add_parser("mcp", help="serve run_goal / get_run as an MCP server over stdio (Claude Desktop, IDEs)")
+    p = sub.add_parser("approver-key", help="make a random key for an approver and print the line for the config")
+    p.add_argument("name")
     sub.add_parser("demo", help="offline demo: incident triage with a Rule-of-Two approval")
     a = ap.parse_args(argv)
 
+    if a.cmd == "approver-key":
+        # Made here and not typed in: a plain SHA-256 is only safe for a key that nobody can guess.
+        key = secrets.token_hex(32)
+        print(f"key for {a.name} (shown once, give it only to them): {key}")
+        print("config line under policy.approvers:")
+        print("  - " + json.dumps({"name": a.name, "key_sha256": hashlib.sha256(key.encode()).hexdigest()}))
+        return
     if a.cmd == "demo":
         cfg_text = resources.files("orchestrator").joinpath("demo.yaml").read_text(encoding="utf-8")
         demo_path = Path("data/demo.yaml")
@@ -162,7 +174,12 @@ def main(argv: list[str] | None = None) -> None:
             await orch.execute(a.run_id)
             return _report(orch, a.run_id)
         if a.cmd == "approve":
-            orch.approve(a.run_id, a.step_id, not a.deny, by=os.environ.get("USER", "cli"), reason=a.reason)
+            name = _approver(settings)
+            try:
+                orch.approve(a.run_id, a.step_id, not a.deny, by=name or os.environ.get("USER", "cli"),
+                             reason=a.reason, verified=name is not None)
+            except NotAllowed as exc:
+                sys.exit(str(exc))
             if a.no_resume:
                 return 0
             await orch.execute(a.run_id)
@@ -201,6 +218,14 @@ def main(argv: list[str] | None = None) -> None:
         return 2
 
     sys.exit(asyncio.run(_with(settings, go, quiet=getattr(a, "quiet", False) or a.cmd in ("show", "events", "runs"))))
+
+
+def _approver(settings: Settings) -> str | None:
+    """Who decides, from the key in ORCHESTRATOR_APPROVER_KEY or typed in. None if no approvers are configured."""
+    if not settings.policy.approvers:
+        return None
+    key = os.environ.get("ORCHESTRATOR_APPROVER_KEY") or getpass.getpass("Approver key (input hidden): ")
+    return settings.policy.approver_for_key(key)
 
 
 async def _demo(settings: Settings) -> int:
